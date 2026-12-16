@@ -128,6 +128,23 @@
         };
         // Liquid ↔ solid on the shelf: % w/v → grams, else density (g/mL). Result is an estimate and is flagged as such.
         const DENS = { 'hydrochloric acid': 1.1, 'diethyl ether': 0.713, 'ethanol': 0.789, 'methanol': 0.792, 'acetone': 0.79, 'sulfuric acid': 1.84, 'nitric acid': 1.4, 'acetic acid': 1.05, 'ethyl acetate': 0.902, 'dichloromethane': 1.33, 'petroleum ether': 0.65, 'hexane': 0.66, 'propan2ol': 0.786, 'ammonia': 0.9, 'toluene': 0.87 };
+        const MW = { 'sodium acetate': 82.03, 'potassium acetate': 98.14, 'sodium hydroxide': 40, 'potassium hydroxide': 56.11, 'hydrochloric acid': 36.46, 'sulfuric acid': 98.08, 'nitric acid': 63.01, 'acetic acid': 60.05, 'ammonia': 17.03, 'sodium chloride': 58.44, 'ammonium chloride': 53.49, 'potassium iodide': 166, 'sodium iodide': 149.89, 'sodium thiosulfate': 158.11, 'sodium nitrite': 69, 'sodium borohydride': 37.83, 'formic acid': 46.03, 'potassium formate': 84.12, 'sodium formate': 68.01, 'sodium carbonate': 105.99, 'sodium hydrogencarbonate': 84.01, 'copper sulfate': 159.61, 'potassium permanganate': 158.03 };
+        const DCONC = { 'hydrochloric acid': 1.18, 'sulfuric acid': 1.84, 'nitric acid': 1.41, 'acetic acid': 1.05, 'ammonia': 0.9 };
+        const HYD = { mono: 1, di: 2, tri: 3, tetra: 4, penta: 5, hexa: 6, hepta: 7, octa: 8, deca: 10 };
+        const mwOf = c => { const k = core(c.name); if (!MW[k]) return null; const n = (/(\d+)\s*h2o/i.exec(c.name) || [])[1] || HYD[((/(mono|di|tri|tetra|penta|hexa|hepta|octa|deca)hydrate/i.exec(c.name) || [])[1] || '').toLowerCase()] || 0; return MW[k] + 18.015 * n; };
+        // Manual wants a dilute solution (e.g. 0.5 M, 25 mL) but the shelf holds the solid / concentrated stock: compute what to really take.
+        const dilutionNeed = (amt, from, c, name) => {
+            const x = UNITS[from], y = UNITS[c.unit]; const m = /(\d+(?:\.\d+)?)\s*M\b/.exec(String(name));
+            if (!m || !x || !y || x.d !== 'vol' || /\d\s*m\b/i.test(c.name) || /aqueous|solution/i.test(c.name)) return null;
+            const pct = (/(\d+(?:\.\d+)?)\s*%/.exec(c.name) || [])[1];
+            if (y.d !== 'mass' && !pct) return null;
+            const mw = mwOf(c); if (!mw) return null;
+            const molar = parseFloat(m[1]), L = amt * x.f, pure = molar * L * mw;
+            let take, how;
+            if (y.d === 'mass') { take = (pct ? pure / (parseFloat(pct) / 100) : pure) / y.f; how = `${m[1]} M × ${fmt(rnd(L * 1000))} mL × ${fmt(rnd(mw))} g/mol = ${fmt(rnd(pure))} g${pct ? ` ÷ ${pct}%` : ''}`; }
+            else { const d = DCONC[core(c.name)]; if (!d) return null; take = pure / (parseFloat(pct) / 100) / d / 1000 / y.f; how = `${m[1]} M × ${fmt(rnd(L * 1000))} mL × ${fmt(rnd(mw))} g/mol ÷ ${pct}% ÷ ${d} g/mL`; }
+            return { need: rnd(take), how: how + ` → ${fmt(rnd(take))} ${c.unit}` };
+        };
         const crossConvert = (amt, from, c, name) => {
             const x = UNITS[from], y = UNITS[c.unit]; if (!x || !y || x.d === y.d || x.d === 'count' || y.d === 'count') return null;
             const pct = /(\d+(?:\.\d+)?)\s*%/.exec(String(name))?.[1], dens = DENS[core(name)] || 1;
@@ -150,9 +167,12 @@
                 const c = free ? null : (compounds.find(x => x.id === id) || findMatch(l, compounds));
                 const invalid = !Number.isFinite(actual) || actual < 0;
                 const unit = o.unit || l.unit;
-                let need = c && !invalid ? convert(actual, unit, c.unit) : null, est = false;
-                if (c && !invalid && need === null) { need = crossConvert(actual, unit, c, l.name); est = need !== null; }
-                return { l, c, planned, actual, need, invalid, unit, free, est };
+                let need = c && !invalid ? convert(actual, unit, c.unit) : null, est = false, calc = '';
+                const dl = c && !invalid && !free ? dilutionNeed(actual, unit, c, l.name) : null;
+                if (dl) { need = dl.need; est = true; calc = dl.how; }
+                else if (c && !invalid && need === null) { need = crossConvert(actual, unit, c, l.name); est = need !== null; if (est) calc = 'estimated from density / % w/v'; }
+                const warn = c && !free && UNITS[unit]?.d === 'mass' && /aqueous|solution/i.test(c.name) && !/aqueous|solution|\d\s*(m|%)\b/i.test(l.name) ? 'The manual wants the solid, but this shelf item is a solution — check it is the right one.' : '';
+                return { l, c, planned, actual, need, invalid, unit, free, est, calc, warn };
             });
             const tot = {};
             rows.forEach(r => { if (r.c && r.need !== null) tot[r.c.id] = (tot[r.c.id] || 0) + r.need; });
@@ -393,7 +413,7 @@
         const effReason = (r, o0 = {}, session, groups) => {
             const reason = o0.reason || (r.actual === 0 && r.planned > 0 ? 'Protocol Adjustment' : r.substituted ? 'Reagent Substitution' : r.changed ? 'Protocol Adjustment' : '');
             const auto = r.actual === 0 && r.planned > 0 ? 'Left out (not available / not needed)' : r.substituted ? `Used "${r.c.name}" instead of "${r.l.name}"` : reason === 'Group Size Change' ? `Groups run ${groups} (planned ${session.groups})` : r.changed ? 'Quantity/unit adjusted' : '';
-            return { reason, auto, note: ((o0.note || '').trim() || auto) + (r.est ? ' (≈ unit converted by density/%)' : '') };
+            return { reason, auto, note: ((o0.note || '').trim() || auto) + (r.est ? ` (≈ ${r.calc || 'estimated'})` : '') };
         };
         const commitSession = async (session, rows, ov, groups, who) => {
             const F = window.firestore, db = window.db, now = new Date().toISOString();
@@ -448,11 +468,12 @@
             const problem = r => {
                 const o = ov[r.l.id];
                 if (r.invalid) return 'Enter a valid quantity (0 or more)';
-                if (r.actual > 0 && !r.c && !r.free) return 'Not on the shelf: pick a substitute, or press “Leave empty”';
-                if (r.actual > 0 && r.need === null) return 'Cannot compare units: pick the shelf unit, or press “Leave empty”';
-                if (r.actual > 0 && r.status === 'insufficient') return 'Not enough stock: pick another batch/chemical, or press “Leave empty”';
+                if (r.actual > 0 && !r.c && !r.free) return 'Not on the shelf: pick a substitute, or tap “Don’t use”';
+                if (r.actual > 0 && r.need === null) return 'Cannot compare units: pick the shelf unit, or tap “Don’t use”';
+                if (r.actual > 0 && r.status === 'insufficient') return 'Not enough stock: pick another batch/chemical, or tap “Don’t use”';
                 return '';
             };
+            const totals = {}; rows.forEach(r => { if (r.c && r.need > 0) totals[r.c.id] = (totals[r.c.id] || 0) + r.need; });
             const problems = rows.map(problem);
             const nBad = problems.filter(Boolean).length;
 
@@ -467,55 +488,56 @@
             return (
                 <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-2 z-50">
                     <div className="bg-white rounded-lg p-6 w-full max-w-6xl max-h-[95vh] overflow-auto">
-                        <h3 className="text-xl font-bold">Teacher Reconciliation Checklist</h3>
-                        <p className="text-sm text-gray-600 mb-4">{session.course} — {session.title} — planned for {session.groups} group(s). Check each reagent. Use a 🔄 substitute or “Leave empty” if something is missing — reasons are filled in automatically (you can edit them).</p>
+                        <h3 className="text-xl font-bold">Check before taking from stock</h3>
+                        <p className="text-sm text-gray-600 mb-4">{session.course} — {session.title} — {session.groups} group(s). Green = ready. Yellow = fix it: tap a 🔄 suggestion, or “Don’t use”. Nothing is taken until you press the green button.</p>
                         <div className="flex items-center gap-3 mb-4 bg-blue-50 p-3 rounded">
-                            <label className="text-sm font-medium">Groups actually run:</label>
+                            <label className="text-sm font-medium">How many groups really ran?</label>
                             <input type="number" min="0" value={groups} onChange={e => applyGroups(e.target.value)} className="w-24 px-2 py-1 border rounded" />
-                            <span className="text-xs text-gray-600 flex-1">Changing this rescales every “actual” below.</span>
-                            {nBad > 0 && <button onClick={() => rows.forEach((r, i) => { if (problems[i] && !r.invalid) upd(r.l.id, { actual: '0' }); })} className="px-3 py-1 bg-gray-700 text-white rounded text-sm">Leave all problem items empty</button>}
+                            <span className="text-xs text-gray-600 flex-1">Changing this rescales every amount below.</span>
+                            {nBad > 0 && <button onClick={() => rows.forEach((r, i) => { if (problems[i] && !r.invalid) upd(r.l.id, { actual: '0' }); })} className="px-3 py-1 bg-gray-700 text-white rounded text-sm">Don’t use all yellow items</button>}
                         </div>
-                        <div className="overflow-x-auto">
-                            <table className="w-full text-sm">
-                                <thead><tr className="text-left border-b"><th className="p-2">Manual reagent</th><th className="p-2">Inventory item (substitute here)</th><th className="p-2">Planned → Actual</th><th className="p-2">Reason &amp; audit note</th></tr></thead>
-                                <tbody>
-                                    {rows.map((r, i) => {
-                                        const o = ov[r.l.id]; const need = r.substituted || r.changed;
-                                        return (
-                                            <tr key={r.l.id} className={`border-b align-top ${r.status === 'unmatched' ? 'bg-amber-50' : (r.status === 'insufficient' || r.status === 'unit' || r.status === 'invalid') ? 'bg-red-50' : ''}`}>
-                                                <td className="p-2"><div className="font-medium">{r.l.name}</div><div className="text-xs text-gray-500">{fmt(r.l.amountPerGroup)} {r.l.unit}/group{r.l.casNumber ? ` • CAS ${r.l.casNumber}` : ''}</div></td>
-                                                <td className="p-2">
-                                                    <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => { upd(r.l.id, { compoundId: id }); const c = compounds.find(x => x.id === id); if (c && !subNote(r.l, c)) saveAlias(r.l.name, c); }} placeholder="Search inventory to map / substitute..." />
-                                                    <div className="mt-1 flex items-center gap-2 flex-wrap"><Badge s={r.status} />
-                                                        {r.c && <span className="text-xs text-gray-600">{fmt(r.c.currentAmount)} {r.c.unit} on record{r.need !== null && r.need > 0 && r.c.unit !== r.l.unit ? ` • deducts ${fmt(r.need)} ${r.c.unit}` : ''}</span>}
-                                                        {r.est && r.need !== null && <span className="text-xs text-gray-600">≈ {fmt(r.need)} {r.c.unit} (estimated)</span>}
-                                                        {r.substituted && <span className="text-xs text-amber-700 font-medium">substitution</span>}</div>
-                                                    {(!r.c || r.status === 'insufficient' || r.status === 'unit') && <div className="mt-1 flex flex-wrap gap-1">{suggest(r.l, compounds).filter(x => !r.c || x.c.id !== r.c.id).map(x => <button key={x.c.id} title={x.note} onClick={() => upd(r.l.id, { compoundId: x.c.id })} className={`px-2 py-1 border rounded-full text-xs ${x.kind === 'sub' ? 'bg-purple-50 border-purple-200 text-purple-800' : 'bg-blue-50 border-blue-200 text-blue-800'}`}>{x.kind === 'sub' ? '🔄 ' : x.kind === 'similar' ? '≈ ' : ''}{x.c.name}{x.kind === 'sub' && x.note ? ` — ${x.note}` : ''}</button>)}</div>}
-                                                </td>
-                                                <td className="p-2 whitespace-nowrap">
-                                                    <div className="text-xs text-gray-500">planned {fmt(r.planned)} {r.l.unit}</div>
-                                                    <div className="flex items-center gap-1"><input type="number" min="0" step="any" value={o.actual} onChange={e => upd(r.l.id, { actual: e.target.value })} className="w-24 px-2 py-1 border rounded" /><select value={o.unit || r.l.unit} onChange={e => upd(r.l.id, { unit: e.target.value })} className="px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div>
-                                                    {!r.free && (o.actual === '0' ? <button onClick={() => upd(r.l.id, { actual: String(r.planned) })} className="text-xs text-blue-600 underline">↩ use it after all</button> : <button onClick={() => upd(r.l.id, { actual: '0' })} className="text-xs text-gray-600 underline">✕ Leave empty (don’t use)</button>)}
-                                                    {r.changed && r.unit === r.l.unit && <div className="text-xs text-orange-700">Δ {r.actual - r.planned > 0 ? '+' : ''}{fmt(r.actual - r.planned)} {r.l.unit}</div>}
-                                                </td>
-                                                <td className="p-2">
-                                                    {need ? <div className="space-y-1">
-                                                        <select value={o.reason} onChange={e => upd(r.l.id, { reason: e.target.value })} className="w-full px-2 py-1 border rounded"><option value="">{`Auto: ${effReason(r, o, session, groups).reason}`}</option>{REASONS.map(x => <option key={x}>{x}</option>)}</select>
-                                                        <input value={o.note} onChange={e => upd(r.l.id, { note: e.target.value })} placeholder={effReason(r, o, session, groups).auto || 'Note (optional)'} className="w-full px-2 py-1 border rounded" />
-                                                    </div> : <span className="text-xs text-gray-400">No change</span>}
-                                                    {problems[i] && <div className="text-xs text-red-600 mt-1">⚠ {problems[i]}</div>}
-                                                </td>
-                                            </tr>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
+                        <div className="space-y-3">
+                            {rows.map((r, i) => {
+                                const o = ov[r.l.id]; const skipped = o.actual === '0' || r.actual === 0; const bad = !!problems[i]; const left = r.c ? rnd(r.c.currentAmount - (totals[r.c.id] || 0)) : 0;
+                                const sg = (!r.c || r.status === 'insufficient' || r.status === 'unit') ? suggest(r.l, compounds).filter(x => !r.c || x.c.id !== r.c.id) : [];
+                                const er = effReason(r, o, session, groups);
+                                return (
+                                    <div key={r.l.id} className={`rounded-lg border-2 p-3 ${bad ? 'border-amber-300 bg-amber-50' : skipped ? 'border-gray-200 bg-gray-50' : 'border-green-200 bg-green-50'}`}>
+                                        <div className="flex gap-3 items-start">
+                                            <div className="text-2xl leading-none">{bad ? '⚠️' : skipped ? '➖' : '✅'}</div>
+                                            <div className="flex-1 min-w-0">
+                                                <div className="font-bold text-base">{r.l.name} <span className="font-normal text-gray-500 text-sm">— manual says {fmt(r.l.amountPerGroup)} {r.l.unit} per group</span></div>
+                                                {r.free ? <p className="text-gray-600">Water — not counted.</p>
+                                                : skipped ? <p className="text-gray-600">Not used in this lab.</p>
+                                                : r.c && r.need !== null && r.status !== 'insufficient' ? <p className="text-base">Take <strong>{fmt(r.need)} {r.c.unit}</strong> from <strong>{r.c.name}</strong>, batch <strong>{batchRef(r.c)}</strong>{r.c.location ? `, shelf ${r.c.location}` : ''}{isPast(r.c) ? ' (⚠ EXPIRED)' : ''} → <strong>{fmt(left)} {r.c.unit} will be left</strong>.</p>
+                                                : r.c && r.status === 'insufficient' ? <p className="text-base text-red-700">Only {fmt(r.c.currentAmount)} {r.c.unit} of <strong>{r.c.name}</strong> (batch {batchRef(r.c)}) is on the shelf — need {fmt(r.need)}.</p>
+                                                : r.c ? <p className="text-base text-red-700">Can’t compare {r.unit} with <strong>{r.c.name}</strong> ({r.c.unit}). Open “Change” and pick the shelf unit.</p>
+                                                : <p className="text-base text-amber-800">This chemical is not on the shelf.</p>}
+                                                {r.calc && !skipped && <p className="text-xs text-gray-600 mt-1">🧮 {r.calc}{r.calc.includes('→') ? '' : ''}</p>}
+                                                {r.warn && <p className="text-sm text-amber-800 mt-1">⚠ {r.warn}</p>}
+                                                {r.c && <p className="text-xs text-gray-500 mt-1 break-words">Full batch: {compLabel(r.c)}</p>}
+                                                {bad && <p className="text-sm text-red-600 mt-1">{problems[i]}</p>}
+                                                {sg.length > 0 && <div className="mt-2"><span className="text-sm text-gray-700">Use instead: </span>{sg.map(x => <button key={x.c.id} title={x.note} onClick={() => upd(r.l.id, { compoundId: x.c.id })} className={`m-0.5 px-2 py-1 border rounded-full text-sm text-left ${x.kind === 'sub' ? 'bg-purple-50 border-purple-200 text-purple-800' : 'bg-blue-50 border-blue-200 text-blue-800'}`}>{x.kind === 'sub' ? '🔄 ' : x.kind === 'similar' ? '≈ ' : ''}{x.c.name} <span className="text-xs">(batch {batchRef(x.c)}, {fmt(x.c.currentAmount)} {x.c.unit} left)</span>{x.kind === 'sub' && x.note ? <span className="block text-xs">{x.note}</span> : null}</button>)}</div>}
+                                            </div>
+                                            {!r.free && <div className="flex flex-col gap-1 items-end shrink-0">
+                                                {skipped ? <button onClick={() => upd(r.l.id, { actual: String(r.planned) })} className="px-3 py-1 border rounded bg-white text-sm">↩ Use it</button> : <button onClick={() => upd(r.l.id, { actual: '0' })} className="px-3 py-1 border rounded bg-white text-sm">✕ Don’t use</button>}
+                                            </div>}
+                                        </div>
+                                        {!r.free && <details className="mt-2 ml-9 text-sm"><summary className="cursor-pointer text-blue-700">Change item, amount or note</summary>
+                                            <div className="mt-2 grid md:grid-cols-3 gap-3">
+                                                <div><div className="text-xs text-gray-500 mb-1">Shelf item</div><Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => { upd(r.l.id, { compoundId: id }); const c = compounds.find(x => x.id === id); if (c && !subNote(r.l, c)) saveAlias(r.l.name, c); }} placeholder="Search shelf…" /></div>
+                                                <div><div className="text-xs text-gray-500 mb-1">Amount really used (manual: {fmt(r.planned)} {r.l.unit})</div><div className="flex gap-1"><input type="number" min="0" step="any" value={o.actual} onChange={e => upd(r.l.id, { actual: e.target.value })} className="w-24 px-2 py-1 border rounded" /><select value={o.unit || r.l.unit} onChange={e => upd(r.l.id, { unit: e.target.value })} className="px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div></div>
+                                                <div><div className="text-xs text-gray-500 mb-1">Why different? (filled automatically)</div><select value={o.reason} onChange={e => upd(r.l.id, { reason: e.target.value })} className="w-full px-2 py-1 border rounded mb-1"><option value="">{er.reason ? `Auto: ${er.reason}` : 'No change'}</option>{REASONS.map(x => <option key={x}>{x}</option>)}</select><input value={o.note} onChange={e => upd(r.l.id, { note: e.target.value })} placeholder={er.auto || 'Note (optional)'} className="w-full px-2 py-1 border rounded" /></div>
+                                            </div></details>}
+                                    </div>
+                                );
+                            })}
                         </div>
                         {err && <div className="mt-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
                         <div className="flex items-center gap-3 mt-6">
-                            <span className="text-sm text-gray-600 flex-1">{nBad ? `${nBad} item(s) need attention before you can finalize.` : 'All items verified. Finalizing locks this session and deducts the actual amounts from inventory.'}</span>
+                            <span className="text-sm text-gray-600 flex-1">{nBad ? `${nBad} yellow item(s) to fix first.` : 'All green. This locks the lab and takes the amounts from stock (Admin can undo).'}</span>
                             <button onClick={onClose} className="px-4 py-2 border rounded-lg">Cancel</button>
-                            <button onClick={finalize} disabled={nBad > 0 || busy} className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-40 disabled:cursor-not-allowed">{busy ? 'Working…' : 'Finalize & Deduct from Inventory'}</button>
+                            <button onClick={finalize} disabled={nBad > 0 || busy} className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-40 disabled:cursor-not-allowed">{busy ? 'Working…' : '✔ Take from stock now'}</button>
                         </div>
                     </div>
                 </div>
