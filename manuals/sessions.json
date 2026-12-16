@@ -1,0 +1,408 @@
+[
+ {
+  "course": "BPS0002",
+  "title": "Lab 1 - Determination of Iron Sulfate",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0002/Lab-1-Determination-of-Iron-Sulfate.pdf",
+  "reagents": [
+   {
+    "name": "Iron(II) sulfate tablets",
+    "amountPerGroup": 5,
+    "unit": "pcs"
+   },
+   {
+    "name": "Potassium manganate(VII) solution, standardised acidified",
+    "amountPerGroup": 60,
+    "unit": "mL"
+   },
+   {
+    "name": "Sulfuric acid 1 M",
+    "amountPerGroup": 80,
+    "unit": "mL"
+   },
+   {
+    "name": "Distilled water",
+    "amountPerGroup": 300,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0002",
+  "title": "Lab 2 - Determination of MgOH",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0002/Lab-2-Determination-of-MgOH.pdf",
+  "reagents": [
+   {
+    "name": "Milk of magnesia",
+    "amountPerGroup": 10,
+    "unit": "mL"
+   },
+   {
+    "name": "Hydrochloric acid 2 M",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium hydroxide solution, standardised",
+    "amountPerGroup": 60,
+    "unit": "mL"
+   },
+   {
+    "name": "Distilled water",
+    "amountPerGroup": 250,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0002",
+  "title": "Lab 3 - Determination of Ka via pH Curves",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0002/Lab-3-Determination-of-Ka-via-pH-Curves.pdf",
+  "reagents": [
+   {
+    "name": "Ethanoic acid solution (unknown conc.)",
+    "amountPerGroup": 35,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium hydroxide solution, standardised",
+    "amountPerGroup": 60,
+    "unit": "mL"
+   },
+   {
+    "name": "Phenolphthalein indicator",
+    "amountPerGroup": 1,
+    "unit": "mL"
+   },
+   {
+    "name": "Distilled water",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0002",
+  "title": "Lab 4 - Investigating Buffers",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0002/Lab-4-Investigating-Buffers.pdf",
+  "reagents": [
+   {
+    "name": "Ethanoic acid 0.5 M",
+    "amountPerGroup": 75,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium ethanoate 0.5 M",
+    "amountPerGroup": 75,
+    "unit": "mL"
+   },
+   {
+    "name": "Methanoic acid 0.5 M",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Potassium methanoate 0.5 M",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Ammonium chloride 0.5 M",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Ammonia solution 0.5 M",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Hydrochloric acid 0.5 M",
+    "amountPerGroup": 12,
+    "unit": "mL"
+   },
+   {
+    "name": "Potassium hydroxide 0.5 M",
+    "amountPerGroup": 6,
+    "unit": "mL"
+   },
+   {
+    "name": "Nitric acid 0.0001 M",
+    "amountPerGroup": 50,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0002",
+  "title": "Lab 5 - Determining Activation Energy",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0002/Lab-5-Determining-Activation-Energy.pdf",
+  "reagents": [
+   {
+    "name": "Sodium thiosulfate 0.1 M",
+    "amountPerGroup": 50,
+    "unit": "mL"
+   },
+   {
+    "name": "Hydrochloric acid 0.5 M",
+    "amountPerGroup": 50,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0002",
+  "title": "Lab 6 - Iodine Clock Reaction",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0002/Lab-6-Iodine-Clock-Reaction.pdf",
+  "reagents": [
+   {
+    "name": "Potassium iodide 1.00 M",
+    "amountPerGroup": 22,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium peroxodisulfate 0.0400 M",
+    "amountPerGroup": 12,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium thiosulfate 0.0100 M",
+    "amountPerGroup": 12,
+    "unit": "mL"
+   },
+   {
+    "name": "Starch solution",
+    "amountPerGroup": 6,
+    "unit": "mL"
+   },
+   {
+    "name": "Distilled water",
+    "amountPerGroup": 20,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0003",
+  "title": "Lab 1 - Synthesis of Methyl 4-(Benzoyloxy)Benzoate",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0003/Lab-1-Synthesis-of-Methyl-4-Benzoyloxy-Benzoate.pdf",
+  "reagents": [
+   {
+    "name": "Methyl 4-hydroxybenzoate",
+    "amountPerGroup": 1,
+    "unit": "g"
+   },
+   {
+    "name": "Sodium hydroxide 2 M",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Benzoyl chloride",
+    "amountPerGroup": 1,
+    "unit": "mL"
+   },
+   {
+    "name": "Ethanol",
+    "amountPerGroup": 20,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0003",
+  "title": "Lab 2 - Iodination of Vanillin",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0003/Lab-2-Iodination-of-Vanillin.pdf",
+  "reagents": [
+   {
+    "name": "Vanillin",
+    "amountPerGroup": 1,
+    "unit": "g"
+   },
+   {
+    "name": "Sodium iodide",
+    "amountPerGroup": 1.2,
+    "unit": "g"
+   },
+   {
+    "name": "Ethanol",
+    "amountPerGroup": 20,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium hypochlorite 0.70 M",
+    "amountPerGroup": 12,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium thiosulfate 10%",
+    "amountPerGroup": 5,
+    "unit": "mL"
+   },
+   {
+    "name": "Hydrochloric acid 3 M",
+    "amountPerGroup": 3,
+    "unit": "mL"
+   },
+   {
+    "name": "Propan-2-ol",
+    "amountPerGroup": 20,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0003",
+  "title": "Lab 3 - Synthesis of Azo Compounds",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0003/Lab-3-Synthesis-of-Azo-Compounds.pdf",
+  "reagents": [
+   {
+    "name": "Benzocaine",
+    "amountPerGroup": 0.25,
+    "unit": "g"
+   },
+   {
+    "name": "Hydrochloric acid 2 M",
+    "amountPerGroup": 10,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium nitrite",
+    "amountPerGroup": 2,
+    "unit": "g"
+   },
+   {
+    "name": "Sodium hydroxide 2 M",
+    "amountPerGroup": 2,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0003",
+  "title": "Lab 4 - Synthesis of Antifebrin",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0003/Lab-4-Synthesis-of-Antifebrin.pdf",
+  "reagents": [
+   {
+    "name": "Sodium ethanoate",
+    "amountPerGroup": 6,
+    "unit": "g"
+   },
+   {
+    "name": "Phenylammonium chloride",
+    "amountPerGroup": 1,
+    "unit": "g"
+   },
+   {
+    "name": "Ethanoic anhydride",
+    "amountPerGroup": 3,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0003",
+  "title": "Lab 5 - Chemoselective Red'n 1",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0003/Lab-5-Chemoselective-Red-n-1.pdf",
+  "reagents": [
+   {
+    "name": "3-Nitroacetophenone",
+    "amountPerGroup": 1.65,
+    "unit": "g"
+   },
+   {
+    "name": "Ethanol",
+    "amountPerGroup": 20,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium borohydride",
+    "amountPerGroup": 0.42,
+    "unit": "g"
+   },
+   {
+    "name": "Ethyl ethanoate",
+    "amountPerGroup": 60,
+    "unit": "mL"
+   },
+   {
+    "name": "Brine",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "BPS0003",
+  "title": "Lab 6 - Chemoselective Red'n 2",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/BPS0003/Lab-6-Chemoselective-Red-n-2.pdf",
+  "reagents": [
+   {
+    "name": "3-Nitroacetophenone",
+    "amountPerGroup": 1.65,
+    "unit": "g"
+   },
+   {
+    "name": "Ammonium chloride",
+    "amountPerGroup": 0.22,
+    "unit": "g"
+   },
+   {
+    "name": "Iron powder",
+    "amountPerGroup": 2.65,
+    "unit": "g"
+   },
+   {
+    "name": "Ethanol",
+    "amountPerGroup": 25,
+    "unit": "mL"
+   },
+   {
+    "name": "Hydrochloric acid 6 M",
+    "amountPerGroup": 15,
+    "unit": "mL"
+   },
+   {
+    "name": "Sodium bicarbonate 5%",
+    "amountPerGroup": 3,
+    "unit": "mL"
+   },
+   {
+    "name": "Diethyl ether",
+    "amountPerGroup": 3,
+    "unit": "mL"
+   }
+  ]
+ },
+ {
+  "course": "HCS0003",
+  "title": "HCS0003 Lab Guide (PTU)",
+  "groups": 10,
+  "students": 20,
+  "manualUrl": "manuals/HCS0003/HCS0003-Lab-Guide-PTU.pdf",
+  "reagents": []
+ }
+]

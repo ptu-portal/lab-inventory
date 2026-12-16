@@ -105,19 +105,20 @@
         const analyze = (lines, groups, compounds, ov = {}) => {
             const rows = lines.map(l => {
                 const o = ov[l.id] || {};
+                const free = /^(distilled |deionised |deionized |demineralised |tap |di )?water$|^ice$/.test(canon(l.name));
                 const planned = rnd(l.amountPerGroup * groups);
                 const actual = o.actual !== undefined ? parseFloat(o.actual) : planned;
                 const id = o.compoundId !== undefined ? o.compoundId : l.compoundId;
-                const c = compounds.find(x => x.id === id) || findMatch(l, compounds);
+                const c = free ? null : (compounds.find(x => x.id === id) || findMatch(l, compounds));
                 const invalid = !Number.isFinite(actual) || actual < 0;
                 const unit = o.unit || l.unit;
                 const need = c && !invalid ? convert(actual, unit, c.unit) : null;
-                return { l, c, planned, actual, need, invalid, unit };
+                return { l, c, planned, actual, need, invalid, unit, free };
             });
             const tot = {};
             rows.forEach(r => { if (r.c && r.need !== null) tot[r.c.id] = (tot[r.c.id] || 0) + r.need; });
             rows.forEach(r => {
-                r.status = r.invalid ? 'invalid' : !r.c ? 'unmatched' : r.need === null ? 'unit' : stockStatus(r.c, tot[r.c.id]);
+                r.status = r.invalid ? 'invalid' : r.free ? 'ok' : !r.c ? 'unmatched' : r.need === null ? 'unit' : stockStatus(r.c, tot[r.c.id]);
                 r.substituted = !!r.c && !(ALIASES[aliasKey(r.l.name)] && norm(ALIASES[aliasKey(r.l.name)]) === norm(r.c.name)) && matchScore(r.l, r.c) < 60;
                 r.changed = !r.invalid && (r.unit !== r.l.unit || Math.abs(r.actual - r.planned) > 1e-9);
             });
@@ -309,7 +310,7 @@
             const save = async () => {
                 const groups = parseInt(f.groups);
                 if (!f.course.trim() || !f.title.trim() || !f.date || !(groups >= 1)) return setErr('Course, lab title, date and number of groups (≥ 1) are required.');
-                if (f.manualUrl && !/^https?:\/\//i.test(f.manualUrl.trim())) return setErr('Manual link must start with http:// or https://');
+                if (f.manualUrl && !/^(https?:\/\/|manuals\/)/i.test(f.manualUrl.trim())) return setErr('Manual link must start with http:// or https://');
                 const data = { course: f.course.trim(), title: f.title.trim(), date: f.date, groups, students: parseInt(f.students) || 0, manualText: f.manualText, manualUrl: f.manualUrl.trim() };
                 try {
                     if (session) await window.firestore.updateDoc(window.firestore.doc(window.db, 'lab_sessions', session.id), data);
@@ -403,7 +404,7 @@
             const problem = r => {
                 const o = ov[r.l.id];
                 if (r.invalid) return 'Enter a valid quantity (0 or more)';
-                if (r.actual > 0 && !r.c) return 'Map to an inventory item';
+                if (r.actual > 0 && !r.c && !r.free) return 'Map to an inventory item';
                 if (r.actual > 0 && r.need === null) return 'Unit mismatch with inventory item';
                 if (r.actual > 0 && r.status === 'insufficient') return 'Insufficient stock';
                 if ((r.substituted || r.changed) && !o.reason) return 'Pick a reason tag';
@@ -550,7 +551,7 @@
                 await F.deleteDoc(F.doc(window.db, 'lab_sessions', session.id));
                 toast('Lab deleted.'); onBack();
             });
-            const url = session.manualUrl && /^https?:\/\//i.test(session.manualUrl) ? session.manualUrl : '';
+            const url = session.manualUrl && /^(https?:\/\/|manuals\/)/i.test(session.manualUrl) ? session.manualUrl : '';
             return (
                 <div>
                     <button onClick={onBack} className="text-blue-600 hover:underline mb-3">← All labs</button>
@@ -592,7 +593,7 @@
                             <h3 className="text-lg font-bold mb-2">📖 Manual</h3>
                             {session.manualText && <div className="text-sm text-gray-800" dangerouslySetInnerHTML={{ __html: renderMd(session.manualText) }} />}
                             {url && <div className="mt-3"><a href={url} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline text-sm">Open manual in new tab ↗</a>
-                                <iframe src={embedUrl(url)} title="Lab manual" referrerPolicy="no-referrer" className="w-full h-[60vh] border rounded mt-2" /></div>}
+                                <iframe src={embedUrl(url)} title="Lab manual" referrerPolicy="no-referrer" className="w-full h-[78vh] border rounded mt-2" /></div>}
                             {!session.manualText && !url && <p className="text-gray-500 text-sm">No manual yet. Press Edit → “Lab info”.</p>}
                         </div>
                         <div className="bg-white p-5 rounded-lg shadow overflow-x-auto">
@@ -609,6 +610,7 @@
                                                     : editing ? <span><input key={r.l.id + r.l.amountPerGroup} type="number" step="any" defaultValue={r.l.amountPerGroup} onBlur={e => { const v = parseFloat(e.target.value); if (v > 0 && v !== r.l.amountPerGroup) run(() => F.updateDoc(lineDoc(r.l.id), { amountPerGroup: v })); }} className="w-16 px-1 border rounded" /> {r.l.unit}/group</span>
                                                         : `${fmt(r.planned)} ${r.l.unit}`}</td>
                                                 <td className="p-1">{done ? <span>{r.l.finalCompoundName || '— skipped'}<div className="text-xs text-gray-500">{r.l.finalBatch}</div></span>
+                                                    : r.free ? <span className="text-gray-500">Not tracked (water)</span>
                                                     : !r.c && canTeach ? <div><div className="flex flex-wrap gap-1 mb-1">{(sugg[r.l.id] || []).map(c => <button key={c.id} onClick={() => pick(r.l, c.id)} className="px-2 py-1 bg-blue-50 border border-blue-200 text-blue-800 rounded-full text-xs hover:bg-blue-100">{c.name}</button>)}</div><Combo options={opts} value="" onChange={id => pick(r.l, id)} placeholder="Search shelf…" /><div className="mt-1"><Badge s={r.status} /></div></div>
                                                         : <div>{r.c ? r.c.name : '—'}
                                                             {r.c && canTeach && (() => { const bs = compounds.filter(x => norm(x.name) === norm(r.c.name)).sort((a, b) => (new Date(a.expiryDate) - new Date(b.expiryDate))); return bs.length > 1 ? <select value={r.c.id} onChange={e => run(() => F.updateDoc(lineDoc(r.l.id), { compoundId: e.target.value }))} className="block mt-1 px-1 py-1 border rounded text-xs max-w-[16rem]">{bs.map(x => <option key={x.id} value={x.id}>{`${batchRef(x)} · ${fmt(x.currentAmount)} ${x.unit} · exp ${x.expiryDate}`}</option>)}</select> : <div className="text-xs text-gray-500">{`${batchRef(r.c)} · ${fmt(r.c.currentAmount)} ${r.c.unit} left`}</div>; })()}
@@ -652,22 +654,23 @@
             const [selId, setSelId] = useState(null);
             const [form, setForm] = useState(null); // null | {} (new) | session (edit)
             const sel = sessions.find(s => s.id === selId);
+            const importList = async (arr) => {
+                const F = window.firestore; let n = 0, skip = 0;
+                for (const x of (Array.isArray(arr) ? arr : [arr])) {
+                    if (!x.course || !x.title || !(x.groups >= 1)) continue;
+                    if (sessions.some(s => s.course === x.course && s.title === x.title)) { skip++; continue; }
+                    const ref = await F.addDoc(F.collection(window.db, 'lab_sessions'), { course: x.course, title: x.title, date: x.date || today(), groups: x.groups, students: x.students || 0, manualText: x.manualText || '', manualUrl: x.manualUrl || '', status: 'planned', createdBy: who, createdAt: new Date().toISOString() });
+                    let o = Date.now();
+                    for (const l of (x.reagents || [])) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: ref.id, name: l.name, casNumber: l.casNumber || '', amountPerGroup: l.amountPerGroup, unit: l.unit, compoundId: '', order: o++ });
+                    n++;
+                }
+                toast(`${n} lab(s) loaded${skip ? `, ${skip} already there` : ''}.`);
+            };
+            const loadAll = async () => { try { await importList(await fetch('manuals/sessions.json').then(r => r.json())); } catch (err) { alert('Could not load: ' + err.message); } };
             const importJson = e => {
                 const file = e.target.files[0]; e.target.value = ''; if (!file) return;
                 const r = new FileReader();
-                r.onload = async () => {
-                    try {
-                        const F = window.firestore; const arr = JSON.parse(r.result); let n = 0;
-                        for (const x of (Array.isArray(arr) ? arr : [arr])) {
-                            if (!x.course || !x.title || !(x.groups >= 1)) continue;
-                            const ref = await F.addDoc(F.collection(window.db, 'lab_sessions'), { course: x.course, title: x.title, date: x.date || today(), groups: x.groups, students: x.students || 0, manualText: x.manualText || '', manualUrl: x.manualUrl || '', status: 'planned', createdBy: who, createdAt: new Date().toISOString() });
-                            let o = Date.now();
-                            for (const l of (x.reagents || [])) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: ref.id, name: l.name, casNumber: l.casNumber || '', amountPerGroup: l.amountPerGroup, unit: l.unit, compoundId: '', order: o++ });
-                            n++;
-                        }
-                        toast(`${n} session(s) imported.`);
-                    } catch (err) { alert('Import failed: ' + err.message); }
-                };
+                r.onload = async () => { try { await importList(JSON.parse(r.result)); } catch (err) { alert('Import failed: ' + err.message); } };
                 r.readAsText(file);
             };
             const linesOf = id => sessionLines.filter(l => l.sessionId === id).sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -679,7 +682,7 @@
                             <div className="flex justify-between items-center mb-4">
                                 <h2 className="text-2xl font-bold">Labs</h2>
                                 <div className="flex gap-2">
-                                    {isAdmin && <label className="px-4 py-2 border rounded-lg cursor-pointer hover:bg-gray-50" title="Import a sessions .json (see sample_sessions.json)">Import sessions (.json)<input type="file" accept=".json" className="hidden" onChange={importJson} /></label>}
+                                    {isAdmin && <button onClick={loadAll} className="px-4 py-2 bg-amber-500 text-white rounded-lg hover:bg-amber-600">📚 Load all lab manuals</button>}
                                     {canTeach && <button onClick={() => setForm({})} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700">+ New lab</button>}
                                 </div>
                             </div>
