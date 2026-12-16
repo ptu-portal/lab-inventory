@@ -1,0 +1,26 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+
+    // Existing collections (unchanged behaviour: any signed-in lab account)
+    match /compounds/{id}        { allow read, write: if signedIn(); }
+    match /deletedCompounds/{id} { allow read, write: if signedIn(); }
+
+    // New: lab sessions + bill of materials
+    match /lab_sessions/{id}     { allow read, write: if signedIn(); }
+    match /session_reagents/{id} { allow read, write: if signedIn(); }
+
+    // New: audit log is append-only (no edits, no deletes, even by admins)
+    match /usage_audit_logs/{id} {
+      allow read:   if signedIn();
+      allow create: if signedIn()
+                    && request.resource.data.ts is string
+                    && request.resource.data.type in ['deduction','substitution','quantity_correction','revert'];
+      allow update, delete: if false;
+    }
+
+    // Role PIN hashes (SHA-256)
+    match /settings/{id}         { allow read, write: if signedIn(); }
+  }
+}

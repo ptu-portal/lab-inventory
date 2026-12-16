@@ -1,0 +1,1323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lab Inventory System - Cloud</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
+        import { getFirestore, collection, getDocs, addDoc, updateDoc, deleteDoc, doc, onSnapshot, query, orderBy, limit, getDoc, setDoc, runTransaction } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js';
+        import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, onAuthStateChanged, signOut } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js';
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyCH_EbpFLnIFIxh8Udl5QVWcET3JI1aMgc",
+            authDomain: "labinventory-ca2b3.firebaseapp.com",
+            projectId: "labinventory-ca2b3",
+            storageBucket: "labinventory-ca2b3.firebasestorage.app",
+            messagingSenderId: "869492655210",
+            appId: "1:869492655210:web:4926b96e7e43a825bbf613"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+
+        window.firebaseApp = app;
+        window.db = db;
+        window.auth = auth;
+        window.firestore = { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, onSnapshot, query, orderBy, limit, getDoc, setDoc, runTransaction };
+        window.firebaseAuth = { createUserWithEmailAndPassword, signInWithEmailAndPassword, onAuthStateChanged, signOut };
+    </script>
+</head>
+<body>
+    <div id="root"></div>
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+
+        // ===================== LAB SESSIONS UPGRADE: helpers =====================
+        const UNITS = { mg: { d: 'mass', f: 0.001 }, g: { d: 'mass', f: 1 }, kg: { d: 'mass', f: 1000 }, mL: { d: 'vol', f: 0.001 }, L: { d: 'vol', f: 1 }, pcs: { d: 'count', f: 1 } };
+        const REASONS = ['Spill/Repeat', 'Group Size Change', 'Reagent Substitution', 'Protocol Adjustment'];
+        const TYPE_LABEL = { deduction: 'Automatic deduction', substitution: 'Teacher substitution', quantity_correction: 'Quantity correction', revert: 'Admin revert' };
+        const rnd = n => Math.round(n * 1e6) / 1e6;
+        const fmt = n => (Number.isFinite(n) ? String(Math.round(n * 1000) / 1000) : '–');
+        const norm = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const today = () => new Date().toISOString().split('T')[0];
+        const convert = (a, from, to) => { const x = UNITS[from], y = UNITS[to]; return x && y && x.d === y.d ? rnd(a * x.f / y.f) : null; };
+        const batchRef = c => c.batchNo || `${c.purchaseDate || c.registrationDate || ''}/${c.id.slice(0, 4)}`;
+        const isPast = c => new Date(c.expiryDate) < new Date();
+        const compLabel = c => `${c.name} — Batch ${batchRef(c)} — ${fmt(c.currentAmount)} ${c.unit} left — ${c.location || 'no location'}${isPast(c) ? ' — EXPIRED' : ''}`;
+        const sha256 = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('');
+
+        // Best inventory item for a manual line: CAS or exact name; in-stock, non-expired, earliest expiry first.
+        const findMatch = (line, compounds) => {
+            const cas = (line.casNumber || '').trim(); const n = norm(line.name);
+            return compounds
+                .filter(x => (cas && x.casNumber === cas) || norm(x.name) === n)
+                .sort((a, b) => ((b.currentAmount > 0) - (a.currentAmount > 0)) || (isPast(a) - isPast(b)) || (new Date(a.expiryDate) - new Date(b.expiryDate)))[0] || null;
+        };
+        const stockStatus = (c, need) => {
+            if (need > c.currentAmount + 1e-9) return 'insufficient';
+            if (c.currentAmount - need < 0.2 * c.initialAmount) return 'low';
+            return 'ok';
+        };
+        // ov[lineId] = { compoundId, actual } overrides (used by reconciliation). Stock is checked per inventory item across all lines.
+        const analyze = (lines, groups, compounds, ov = {}) => {
+            const rows = lines.map(l => {
+                const o = ov[l.id] || {};
+                const planned = rnd(l.amountPerGroup * groups);
+                const actual = o.actual !== undefined ? parseFloat(o.actual) : planned;
+                const id = o.compoundId !== undefined ? o.compoundId : l.compoundId;
+                const c = compounds.find(x => x.id === id) || findMatch(l, compounds);
+                const invalid = !Number.isFinite(actual) || actual < 0;
+                const need = c && !invalid ? convert(actual, l.unit, c.unit) : null;
+                return { l, c, planned, actual, need, invalid };
+            });
+            const tot = {};
+            rows.forEach(r => { if (r.c && r.need !== null) tot[r.c.id] = (tot[r.c.id] || 0) + r.need; });
+            rows.forEach(r => {
+                r.status = r.invalid ? 'invalid' : !r.c ? 'unmatched' : r.need === null ? 'unit' : stockStatus(r.c, tot[r.c.id]);
+                r.substituted = !!r.c && norm(r.c.name) !== norm(r.l.name);
+                r.changed = !r.invalid && Math.abs(r.actual - r.planned) > 1e-9;
+            });
+            return rows;
+        };
+
+        const BADGE = {
+            ok: ['In Stock', 'bg-green-100 text-green-800'],
+            low: ['Low Stock', 'bg-orange-100 text-orange-800'],
+            insufficient: ['Insufficient', 'bg-red-100 text-red-800'],
+            unmatched: ['Unmatched Name', 'bg-amber-100 text-amber-800'],
+            unit: ['Unit Mismatch', 'bg-red-100 text-red-800'],
+            invalid: ['Invalid Qty', 'bg-red-100 text-red-800']
+        };
+        const Badge = ({ s }) => <span className={`px-2 py-1 rounded-full text-xs font-medium whitespace-nowrap ${BADGE[s][1]}`}>{BADGE[s][0]}</span>;
+
+        const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const inlineMd = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\*(.+?)\*/g, '<em>$1</em>').replace(/`(.+?)`/g, '<code class="bg-gray-100 px-1 rounded">$1</code>');
+        const renderMd = (t) => {
+            const out = []; let list = null;
+            const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+            for (const raw of (t || '').split('\n')) {
+                const l = raw.trimEnd(); let m;
+                if ((m = l.match(/^(#{1,3})\s+(.*)/))) { close(); const n = m[1].length; out.push(`<h${n + 1} class="font-bold mt-3 mb-1 ${n === 1 ? 'text-xl' : n === 2 ? 'text-lg' : 'text-base'}">${inlineMd(m[2])}</h${n + 1}>`); }
+                else if ((m = l.match(/^\s*[-*]\s+(.*)/))) { if (list !== 'ul') { close(); out.push('<ul class="list-disc ml-6">'); list = 'ul'; } out.push(`<li>${inlineMd(m[1])}</li>`); }
+                else if ((m = l.match(/^\s*\d+[.)]\s+(.*)/))) { if (list !== 'ol') { close(); out.push('<ol class="list-decimal ml-6">'); list = 'ol'; } out.push(`<li>${inlineMd(m[1])}</li>`); }
+                else if (!l.trim()) close();
+                else { close(); out.push(`<p class="my-1">${inlineMd(l)}</p>`); }
+            }
+            close(); return out.join('');
+        };
+        const embedUrl = u => /drive\.google\.com\/file\/d\/[^/]+\/view/.test(u) ? u.replace(/\/view.*$/, '/preview') : /\.docx?(\?|#|$)/i.test(u) ? 'https://view.officeapps.live.com/op/embed.aspx?src=' + encodeURIComponent(u) : u;
+        const download = (blob, name) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+
+        const Combo = ({ options, value, onChange, placeholder }) => {
+            const [q, setQ] = useState(''); const [open, setOpen] = useState(false);
+            const cur = options.find(o => o.id === value);
+            const list = options.filter(o => norm(o.label).includes(norm(q))).slice(0, 50);
+            return (
+                <div className="relative min-w-[16rem]">
+                    <input value={open ? q : (cur ? cur.label : '')} placeholder={placeholder || 'Search inventory...'}
+                        onFocus={() => { setOpen(true); setQ(''); }} onChange={e => setQ(e.target.value)} onBlur={() => setTimeout(() => setOpen(false), 150)}
+                        className="w-full px-2 py-1 border rounded text-sm" />
+                    {open && (
+                        <div className="absolute z-30 left-0 right-0 mt-1 max-h-56 overflow-auto bg-white border rounded shadow-lg">
+                            {list.length ? list.map(o => <div key={o.id} onMouseDown={() => { onChange(o.id); setOpen(false); }} className="px-3 py-2 text-sm hover:bg-blue-50 cursor-pointer">{o.label}</div>)
+                                : <div className="px-3 py-2 text-sm text-gray-500">No match in inventory</div>}
+                        </div>
+                    )}
+                </div>
+            );
+        };
+        const ConfirmBtn = ({ label, onYes, cls }) => {
+            const [ask, setAsk] = useState(false);
+            return ask
+                ? <span className="inline-flex gap-1 items-center text-sm"><span>Sure?</span><button onClick={() => { setAsk(false); onYes(); }} className="px-2 py-1 bg-red-600 text-white rounded">Yes</button><button onClick={() => setAsk(false)} className="px-2 py-1 border rounded">No</button></span>
+                : <button onClick={() => setAsk(true)} className={cls}>{label}</button>;
+        };
+
+        // Reagent lines from the manual: "- Ethanol 95%: 25 mL" under a Reagents/Materials heading (or anywhere if none).
+        const parseManual = (t) => {
+            const U = { mg: 'mg', g: 'g', kg: 'kg', ml: 'mL', l: 'L', pcs: 'pcs' };
+            const lines = (t || '').split('\n'); let inSec = false, hasSec = lines.some(l => /^#+\s.*(reagent|material|chemical|bill)/i.test(l));
+            const out = [];
+            lines.forEach(l => {
+                if (/^#+\s/.test(l)) { inSec = /reagent|material|chemical|bill/i.test(l); return; }
+                if (hasSec && !inSec) return;
+                const m = l.match(/^\s*(?:[-*•]|\d+[.)])?\s*(.+?)\s*(?::|[-–—]|,|\()\s*(\d+(?:[.,]\d+)?)\s*(mg|kg|g|ml|l|pcs)\b/i);
+                if (m) out.push({ name: m[1].replace(/\*\*/g, '').trim(), amountPerGroup: parseFloat(m[2].replace(',', '.')), unit: U[m[3].toLowerCase()] });
+            });
+            return out;
+        };
+        const EditCompoundModal = ({ c, onClose, toast }) => {
+            const [f, setF] = useState({ name: c.name, casNumber: c.casNumber || '', batchNo: c.batchNo || '', currentAmount: String(c.currentAmount), initialAmount: String(c.initialAmount), unit: c.unit, location: c.location || '', purchaseDate: c.purchaseDate || '', expiryDate: c.expiryDate || '', cost: String(c.cost || 0), supplier: c.supplier || '', deliveryCompany: c.deliveryCompany || '' });
+            const [err, setErr] = useState('');
+            const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+            const save = async () => {
+                const cur = parseFloat(f.currentAmount), ini = parseFloat(f.initialAmount);
+                if (!f.name.trim() || !(cur >= 0) || !(ini > 0)) return setErr('Name, current amount (≥ 0) and initial amount (> 0) are required.');
+                try {
+                    await window.firestore.updateDoc(window.firestore.doc(window.db, 'compounds', c.id), { ...f, name: f.name.trim(), currentAmount: cur, initialAmount: ini, cost: parseFloat(f.cost) || 0 });
+                    toast('Compound updated!'); onClose();
+                } catch (e) { setErr(e.message); }
+            };
+            const fld = (k, label, type) => <div key={k}><label className="block text-sm font-medium mb-1">{label}</label><input type={type || 'text'} value={f[k]} onChange={e => set(k, e.target.value)} className="w-full px-3 py-2 border rounded-lg" /></div>;
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                    <div className="bg-white rounded-lg p-6 max-w-2xl w-full max-h-[90vh] overflow-auto">
+                        <h3 className="text-xl font-bold mb-4">Edit Compound (Admin)</h3>
+                        <div className="grid md:grid-cols-2 gap-3">
+                            {fld('name', 'Name')}{fld('casNumber', 'CAS')}{fld('batchNo', 'Batch / Lot No.')}{fld('location', 'Location (move)')}
+                            {fld('currentAmount', 'Current amount', 'number')}{fld('initialAmount', 'Initial amount', 'number')}
+                            <div><label className="block text-sm font-medium mb-1">Unit</label><select value={f.unit} onChange={e => set('unit', e.target.value)} className="w-full px-3 py-2 border rounded-lg">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div>
+                            {fld('cost', 'Cost (UZS)', 'number')}{fld('purchaseDate', 'Purchase date', 'date')}{fld('expiryDate', 'Expiry date', 'date')}{fld('supplier', 'Supplier')}{fld('deliveryCompany', 'Delivery company')}
+                        </div>
+                        {err && <div className="mt-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
+                        <div className="flex gap-3 mt-6"><button onClick={onClose} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button><button onClick={save} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg">Save</button></div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ===================== Role (PIN) modal =====================
+        const RoleModal = ({ current, onDone, onClose }) => {
+            const [role, setRole] = useState(current.role === 'viewer' ? 'teacher' : current.role);
+            const [name, setName] = useState(current.name || '');
+            const [pin, setPin] = useState('');
+            const [msg, setMsg] = useState('');
+            const [np, setNp] = useState({ admin: '', teacher: '' });
+            const ref = () => window.firestore.doc(window.db, 'settings', 'pins');
+            const submit = async () => {
+                if (role === 'viewer') return onDone({ role: 'viewer', name: '' });
+                if (!name.trim()) return setMsg('Enter your name (used in the audit log).');
+                if (!/^\d{4,8}$/.test(pin)) return setMsg('PIN must be 4–8 digits.');
+                try {
+                    const snap = await window.firestore.getDoc(ref());
+                    const d = snap.exists() ? snap.data() : {};
+                    const h = await sha256(pin);
+                    if (!d[role]) { await window.firestore.setDoc(ref(), { [role]: h }, { merge: true }); onDone({ role, name: name.trim() }, 'First login: your PIN was saved for the ' + role + ' role.'); }
+                    else if (d[role] === h) onDone({ role, name: name.trim() });
+                    else setMsg('Wrong PIN.');
+                } catch (e) { setMsg(e.message); }
+            };
+            const savePins = async () => {
+                const upd = {};
+                for (const k of ['admin', 'teacher']) { if (np[k]) { if (!/^\d{4,8}$/.test(np[k])) return setMsg('New PINs must be 4–8 digits.'); upd[k] = await sha256(np[k]); } }
+                if (!Object.keys(upd).length) return setMsg('Enter a new PIN to save.');
+                try { await window.firestore.setDoc(ref(), upd, { merge: true }); setNp({ admin: '', teacher: '' }); setMsg('PIN(s) updated.'); } catch (e) { setMsg(e.message); }
+            };
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                    <div className="bg-white rounded-lg p-6 max-w-md w-full">
+                        <h3 className="text-xl font-bold mb-4">Switch Role</h3>
+                        <div className="space-y-3">
+                            <select value={role} onChange={e => { setRole(e.target.value); setMsg(''); }} className="w-full px-3 py-2 border rounded-lg">
+                                <option value="teacher">Teacher / Instructor</option><option value="admin">Lab Manager / Admin</option><option value="viewer">Viewer (read-only)</option>
+                            </select>
+                            {role !== 'viewer' && <>
+                                <input value={name} onChange={e => setName(e.target.value)} placeholder="Your name" className="w-full px-3 py-2 border rounded-lg" />
+                                <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} placeholder="PIN (4–8 digits)" className="w-full px-3 py-2 border rounded-lg" onKeyDown={e => e.key === 'Enter' && submit()} />
+                                <p className="text-xs text-gray-500">If no PIN exists yet for this role, the PIN you enter now becomes the PIN.</p>
+                            </>}
+                            {current.role === 'admin' && (
+                                <div className="border-t pt-3 mt-3">
+                                    <p className="text-sm font-medium mb-2">Admin: set / reset PINs</p>
+                                    <div className="flex gap-2">
+                                        <input type="password" value={np.admin} onChange={e => setNp({ ...np, admin: e.target.value })} placeholder="New admin PIN" className="flex-1 px-3 py-2 border rounded-lg text-sm" />
+                                        <input type="password" value={np.teacher} onChange={e => setNp({ ...np, teacher: e.target.value })} placeholder="New teacher PIN" className="flex-1 px-3 py-2 border rounded-lg text-sm" />
+                                    </div>
+                                    <button onClick={savePins} className="mt-2 px-3 py-1 border rounded text-sm">Save PINs</button>
+                                </div>
+                            )}
+                            {msg && <div className="bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2 rounded text-sm">{msg}</div>}
+                        </div>
+                        <div className="flex gap-3 mt-6">
+                            <button onClick={onClose} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                            <button onClick={submit} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg">Continue</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ===================== Session create / edit =====================
+        const SessionForm = ({ session, who, onClose, toast }) => {
+            const [f, setF] = useState(session
+                ? { course: session.course, title: session.title, date: session.date, groups: String(session.groups), students: session.students ? String(session.students) : '', manualText: session.manualText || '', manualUrl: session.manualUrl || '' }
+                : { course: '', title: '', date: today(), groups: '', students: '', manualText: '', manualUrl: '' });
+            const [err, setErr] = useState('');
+            const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+            const importFile = e => {
+                const file = e.target.files[0]; if (!file) return;
+                const r = new FileReader();
+                r.onload = () => { let t = String(r.result); if (/\.html?$/i.test(file.name)) t = new DOMParser().parseFromString(t, 'text/html').body.textContent; set('manualText', t.trim()); };
+                r.readAsText(file);
+            };
+            const save = async () => {
+                const groups = parseInt(f.groups);
+                if (!f.course.trim() || !f.title.trim() || !f.date || !(groups >= 1)) return setErr('Course, lab title, date and number of groups (≥ 1) are required.');
+                if (f.manualUrl && !/^https?:\/\//i.test(f.manualUrl.trim())) return setErr('Manual link must start with http:// or https://');
+                const data = { course: f.course.trim(), title: f.title.trim(), date: f.date, groups, students: parseInt(f.students) || 0, manualText: f.manualText, manualUrl: f.manualUrl.trim() };
+                try {
+                    if (session) await window.firestore.updateDoc(window.firestore.doc(window.db, 'lab_sessions', session.id), data);
+                    else await window.firestore.addDoc(window.firestore.collection(window.db, 'lab_sessions'), { ...data, status: 'planned', createdBy: who, createdAt: new Date().toISOString() });
+                    toast(session ? 'Session updated!' : 'Session created!'); onClose();
+                } catch (e) { setErr(e.message); }
+            };
+            const inp = 'w-full px-3 py-2 border rounded-lg';
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                    <div className="bg-white rounded-lg p-6 max-w-2xl w-full max-h-[90vh] overflow-auto">
+                        <h3 className="text-xl font-bold mb-4">{session ? 'Edit Lab Session' : 'New Lab Session'}</h3>
+                        <div className="grid md:grid-cols-2 gap-4">
+                            <div><label className="block text-sm font-medium mb-1">Course Name *</label><input className={inp} value={f.course} onChange={e => set('course', e.target.value)} /></div>
+                            <div><label className="block text-sm font-medium mb-1">Lab Title *</label><input className={inp} value={f.title} onChange={e => set('title', e.target.value)} /></div>
+                            <div><label className="block text-sm font-medium mb-1">Session Date *</label><input type="date" className={inp} value={f.date} onChange={e => set('date', e.target.value)} /></div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <div><label className="block text-sm font-medium mb-1">Groups *</label><input type="number" min="1" disabled={!!session && session.status === 'finalized'} className={inp} value={f.groups} onChange={e => set('groups', e.target.value)} /></div>
+                                <div><label className="block text-sm font-medium mb-1">Students</label><input type="number" min="0" className={inp} value={f.students} onChange={e => set('students', e.target.value)} /></div>
+                            </div>
+                        </div>
+                        <div className="mt-4"><label className="block text-sm font-medium mb-1">Manual link (PDF / DOCX / Google Drive, must be shareable)</label>
+                            <input className={inp} value={f.manualUrl} onChange={e => set('manualUrl', e.target.value)} placeholder="https://..." /></div>
+                        <div className="mt-4">
+                            <div className="flex justify-between items-center mb-1">
+                                <label className="text-sm font-medium">Protocol text (supports # headings, - bullets, 1. steps, **bold**)</label>
+                                <label className="text-sm text-blue-600 cursor-pointer hover:underline">Load .md / .txt / .html<input type="file" accept=".md,.txt,.html,.htm" className="hidden" onChange={importFile} /></label>
+                            </div>
+                            <textarea className={inp + ' font-mono text-sm'} rows="9" value={f.manualText} onChange={e => set('manualText', e.target.value)} placeholder={'# Titration of acetic acid\n1. Pipette 25 mL of sample...\n- Wear gloves and goggles'} />
+                        </div>
+                        {err && <div className="mt-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
+                        <div className="flex gap-3 mt-6">
+                            <button onClick={onClose} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                            <button onClick={save} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg">{session ? 'Save Changes' : 'Create Session'}</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ===================== Teacher Reconciliation Checklist =====================
+        const ReconcileModal = ({ session, lines, compounds, who, onClose, toast }) => {
+            const [ov, setOv] = useState(() => { const o = {}; lines.forEach(l => { o[l.id] = { actual: String(rnd(l.amountPerGroup * session.groups)), reason: '', note: '' }; }); return o; });
+            const [groups, setGroups] = useState(String(session.groups));
+            const [busy, setBusy] = useState(false);
+            const [err, setErr] = useState('');
+            const upd = (id, p) => setOv(prev => ({ ...prev, [id]: { ...prev[id], ...p } }));
+            const rows = analyze(lines, session.groups, compounds, ov);
+            const opts = [...compounds].sort((a, b) => a.name.localeCompare(b.name)).map(c => ({ id: c.id, label: compLabel(c) }));
+            const applyGroups = v => {
+                setGroups(v); const g = parseFloat(v);
+                if (!(g >= 0)) return;
+                setOv(prev => { const n = {}; lines.forEach(l => { const actual = rnd(l.amountPerGroup * g); n[l.id] = { ...prev[l.id], actual: String(actual), reason: prev[l.id].reason || (Math.abs(actual - l.amountPerGroup * session.groups) > 1e-9 ? 'Group Size Change' : '') }; }); return n; });
+            };
+            const problem = r => {
+                const o = ov[r.l.id];
+                if (r.invalid) return 'Enter a valid quantity (0 or more)';
+                if (r.actual > 0 && !r.c) return 'Map to an inventory item';
+                if (r.actual > 0 && r.need === null) return 'Unit mismatch with inventory item';
+                if (r.actual > 0 && r.status === 'insufficient') return 'Insufficient stock';
+                if ((r.substituted || r.changed) && !o.reason) return 'Pick a reason tag';
+                if ((r.substituted || r.changed) && o.note.trim().length < 3) return 'Add an audit note';
+                return '';
+            };
+            const problems = rows.map(problem);
+            const nBad = problems.filter(Boolean).length;
+
+            const finalize = async () => {
+                setBusy(true); setErr('');
+                const F = window.firestore, db = window.db, now = new Date().toISOString();
+                try {
+                    await F.runTransaction(db, async tx => {
+                        const sRef = F.doc(db, 'lab_sessions', session.id);
+                        const sSnap = await tx.get(sRef);
+                        if (!sSnap.exists() || sSnap.data().status === 'finalized') throw new Error('This session is already finalized or no longer exists.');
+                        const ids = [...new Set(rows.filter(r => r.c && r.need > 0).map(r => r.c.id))];
+                        const live = {};
+                        for (const id of ids) {
+                            const snap = await tx.get(F.doc(db, 'compounds', id));
+                            if (!snap.exists()) throw new Error('An inventory item was deleted meanwhile. Close and re-open reconciliation.');
+                            live[id] = { ...snap.data(), usageHistory: snap.data().usageHistory || [] };
+                        }
+                        const need = {};
+                        rows.forEach(r => { if (r.c && r.need > 0) need[r.c.id] = rnd((need[r.c.id] || 0) + r.need); });
+                        ids.forEach(id => { if (need[id] > live[id].currentAmount + 1e-9) throw new Error(`Insufficient stock for ${live[id].name}: need ${fmt(need[id])} ${live[id].unit}, have ${fmt(live[id].currentAmount)}.`); });
+                        rows.forEach(r => {
+                            if (r.c && r.need > 0) {
+                                live[r.c.id].currentAmount = Math.max(0, rnd(live[r.c.id].currentAmount - r.need));
+                                live[r.c.id].usageHistory.push({ date: today(), amount: r.need, user: who, purpose: `Lab session: ${session.title} (${session.course})`, sessionId: session.id });
+                            }
+                        });
+                        ids.forEach(id => tx.update(F.doc(db, 'compounds', id), { currentAmount: live[id].currentAmount, usageHistory: live[id].usageHistory }));
+                        const log = extra => tx.set(F.doc(F.collection(db, 'usage_audit_logs')), { ts: now, teacher: who, sessionId: session.id, sessionTitle: session.title, course: session.course, ...extra });
+                        rows.forEach(r => {
+                            const o = ov[r.l.id];
+                            const base = { manualName: r.l.name, compoundId: r.c ? r.c.id : '', compoundName: r.c ? r.c.name : '', batch: r.c ? batchRef(r.c) : '', unit: r.l.unit, planned: r.planned, actual: r.actual, delta: rnd(r.actual - r.planned), reason: o.reason, note: o.note.trim() };
+                            tx.update(F.doc(db, 'session_reagents', r.l.id), { finalCompoundId: r.c ? r.c.id : '', finalCompoundName: r.c ? r.c.name : '', finalBatch: r.c ? batchRef(r.c) : '', plannedAmount: r.planned, actualAmount: r.actual, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '', reason: o.reason, note: o.note.trim() });
+                            log({ type: 'deduction', ...base, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '' });
+                            if (r.substituted) log({ type: 'substitution', ...base, note: `Manual "${r.l.name}" → inventory "${r.c.name}" (batch ${batchRef(r.c)}). ${o.note.trim()}` });
+                            if (r.changed) log({ type: 'quantity_correction', ...base });
+                        });
+                        tx.update(sRef, { status: 'finalized', finalizedBy: who, finalizedAt: now, actualGroups: parseFloat(groups) || session.groups });
+                    });
+                    toast('Session finalized — inventory updated!'); onClose();
+                } catch (e) { setErr(e.message); setBusy(false); }
+            };
+
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-2 z-50">
+                    <div className="bg-white rounded-lg p-6 w-full max-w-6xl max-h-[95vh] overflow-auto">
+                        <h3 className="text-xl font-bold">Teacher Reconciliation Checklist</h3>
+                        <p className="text-sm text-gray-600 mb-4">{session.course} — {session.title} — planned for {session.groups} group(s). Verify each reagent against the shelf, correct the quantity actually used, and give a reason for every change.</p>
+                        <div className="flex items-center gap-3 mb-4 bg-blue-50 p-3 rounded">
+                            <label className="text-sm font-medium">Groups actually run:</label>
+                            <input type="number" min="0" value={groups} onChange={e => applyGroups(e.target.value)} className="w-24 px-2 py-1 border rounded" />
+                            <span className="text-xs text-gray-600">Changing this rescales every “actual” below (you can still edit each one).</span>
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-sm">
+                                <thead><tr className="text-left border-b"><th className="p-2">Manual reagent</th><th className="p-2">Inventory item (substitute here)</th><th className="p-2">Planned → Actual</th><th className="p-2">Reason &amp; audit note</th></tr></thead>
+                                <tbody>
+                                    {rows.map((r, i) => {
+                                        const o = ov[r.l.id]; const need = r.substituted || r.changed;
+                                        return (
+                                            <tr key={r.l.id} className={`border-b align-top ${r.status === 'unmatched' ? 'bg-amber-50' : (r.status === 'insufficient' || r.status === 'unit' || r.status === 'invalid') ? 'bg-red-50' : ''}`}>
+                                                <td className="p-2"><div className="font-medium">{r.l.name}</div><div className="text-xs text-gray-500">{fmt(r.l.amountPerGroup)} {r.l.unit}/group{r.l.casNumber ? ` • CAS ${r.l.casNumber}` : ''}</div></td>
+                                                <td className="p-2">
+                                                    <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => upd(r.l.id, { compoundId: id })} placeholder="Search inventory to map / substitute..." />
+                                                    <div className="mt-1 flex items-center gap-2 flex-wrap"><Badge s={r.status} />
+                                                        {r.c && <span className="text-xs text-gray-600">{fmt(r.c.currentAmount)} {r.c.unit} on record{r.need !== null && r.need > 0 && r.c.unit !== r.l.unit ? ` • deducts ${fmt(r.need)} ${r.c.unit}` : ''}</span>}
+                                                        {r.substituted && <span className="text-xs text-amber-700 font-medium">substitution</span>}</div>
+                                                </td>
+                                                <td className="p-2 whitespace-nowrap">
+                                                    <div className="text-xs text-gray-500">planned {fmt(r.planned)} {r.l.unit}</div>
+                                                    <div className="flex items-center gap-1"><input type="number" min="0" step="any" value={o.actual} onChange={e => upd(r.l.id, { actual: e.target.value })} className="w-24 px-2 py-1 border rounded" /><span>{r.l.unit}</span></div>
+                                                    {r.changed && <div className="text-xs text-orange-700">Δ {r.actual - r.planned > 0 ? '+' : ''}{fmt(r.actual - r.planned)} {r.l.unit}</div>}
+                                                </td>
+                                                <td className="p-2">
+                                                    {need ? <div className="space-y-1">
+                                                        <select value={o.reason} onChange={e => upd(r.l.id, { reason: e.target.value })} className="w-full px-2 py-1 border rounded"><option value="">Reason tag…</option>{REASONS.map(x => <option key={x}>{x}</option>)}</select>
+                                                        <input value={o.note} onChange={e => upd(r.l.id, { note: e.target.value })} placeholder="Audit note (required)" className="w-full px-2 py-1 border rounded" />
+                                                    </div> : <span className="text-xs text-gray-400">No change — no reason needed</span>}
+                                                    {problems[i] && <div className="text-xs text-red-600 mt-1">⚠ {problems[i]}</div>}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                        {err && <div className="mt-3 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
+                        <div className="flex items-center gap-3 mt-6">
+                            <span className="text-sm text-gray-600 flex-1">{nBad ? `${nBad} item(s) need attention before you can finalize.` : 'All items verified. Finalizing locks this session and deducts the actual amounts from inventory.'}</span>
+                            <button onClick={onClose} className="px-4 py-2 border rounded-lg">Cancel</button>
+                            <button onClick={finalize} disabled={nBad > 0 || busy} className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-40 disabled:cursor-not-allowed">{busy ? 'Working…' : 'Finalize & Deduct from Inventory'}</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // ===================== Session detail: manual + BOM side by side =====================
+        const SessionDetail = ({ session, lines, compounds, isAdmin, canTeach, who, onBack, onEdit, toast }) => {
+            const [showRec, setShowRec] = useState(false);
+            const [nl, setNl] = useState({ name: '', casNumber: '', amountPerGroup: '', unit: 'mL', compoundId: '' });
+            const [err, setErr] = useState('');
+            const [revertReason, setRevertReason] = useState('');
+            const [askRevert, setAskRevert] = useState(false);
+            const done = session.status === 'finalized';
+            const rows = analyze(lines, session.groups, compounds);
+            const opts = [...compounds].sort((a, b) => a.name.localeCompare(b.name)).map(c => ({ id: c.id, label: compLabel(c) }));
+            const F = window.firestore;
+            const lineDoc = id => F.doc(window.db, 'session_reagents', id);
+            const addLine = async () => {
+                const amt = parseFloat(nl.amountPerGroup);
+                if (!nl.name.trim() || !(amt > 0)) return setErr('Reagent name and amount per group (> 0) are required.');
+                try {
+                    await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, name: nl.name.trim(), casNumber: nl.casNumber.trim(), amountPerGroup: amt, unit: nl.unit, compoundId: nl.compoundId, order: Date.now() });
+                    setNl({ name: '', casNumber: '', amountPerGroup: '', unit: nl.unit, compoundId: '' }); setErr('');
+                } catch (e) { setErr(e.message); }
+            };
+            const run = async fn => { try { setErr(''); await fn(); } catch (e) { setErr(e.message); } };
+            const revert = async () => {
+                if (revertReason.trim().length < 3) return setErr('Enter a reason for reopening this session.');
+                const db = window.db, now = new Date().toISOString();
+                await run(async () => {
+                    await F.runTransaction(db, async tx => {
+                        const sRef = F.doc(db, 'lab_sessions', session.id);
+                        const sSnap = await tx.get(sRef);
+                        if (!sSnap.exists() || sSnap.data().status !== 'finalized') throw new Error('Session is not finalized.');
+                        const fresh = [];
+                        for (const l of lines) { const s = await tx.get(lineDoc(l.id)); if (s.exists()) fresh.push({ id: s.id, ...s.data() }); }
+                        const ids = [...new Set(fresh.filter(l => l.finalCompoundId && l.deducted > 0).map(l => l.finalCompoundId))];
+                        const live = {};
+                        for (const id of ids) { const s = await tx.get(F.doc(db, 'compounds', id)); if (s.exists()) live[id] = { ...s.data(), usageHistory: s.data().usageHistory || [] }; }
+                        fresh.forEach(l => { const c = live[l.finalCompoundId]; if (c && l.deducted > 0) c.currentAmount = rnd(c.currentAmount + l.deducted); });
+                        Object.keys(live).forEach(id => tx.update(F.doc(db, 'compounds', id), { currentAmount: live[id].currentAmount, usageHistory: live[id].usageHistory.filter(u => u.sessionId !== session.id) }));
+                        fresh.forEach(l => {
+                            const lost = l.deducted > 0 && !live[l.finalCompoundId];
+                            tx.set(F.doc(F.collection(db, 'usage_audit_logs')), { ts: now, type: 'revert', teacher: who, sessionId: session.id, sessionTitle: session.title, course: session.course, manualName: l.name, compoundId: l.finalCompoundId || '', compoundName: l.finalCompoundName || '', batch: l.finalBatch || '', unit: l.unit, planned: l.plannedAmount || 0, actual: l.actualAmount || 0, delta: -(l.actualAmount || 0), deducted: lost ? 0 : -(l.deducted || 0), compoundUnit: l.compoundUnit || '', reason: 'Admin revert', note: revertReason.trim() + (lost ? ' (inventory item no longer exists; stock not restored)' : '') });
+                            tx.update(lineDoc(l.id), { finalCompoundId: null, finalCompoundName: null, finalBatch: null, plannedAmount: null, actualAmount: null, deducted: 0, compoundUnit: null, reason: '', note: '' });
+                        });
+                        tx.update(sRef, { status: 'planned', reopenedBy: who, reopenedAt: now });
+                    });
+                    setAskRevert(false); setRevertReason(''); toast('Session reopened; stock restored.');
+                });
+            };
+            const delSession = () => run(async () => {
+                for (const l of lines) await F.deleteDoc(lineDoc(l.id));
+                await F.deleteDoc(F.doc(window.db, 'lab_sessions', session.id));
+                toast('Session deleted.'); onBack();
+            });
+            const importManual = () => run(async () => {
+                const have = new Set(lines.map(l => norm(l.name)));
+                const found = parseManual(session.manualText).filter(x => x.amountPerGroup > 0 && !have.has(norm(x.name)));
+                if (!found.length) throw new Error('No new reagent lines found. Put them under a "# Reagents" heading as "- Ethanol 95%: 25 mL" (per group).');
+                let o = Date.now();
+                for (const x of found) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, ...x, casNumber: '', compoundId: '', order: o++ });
+                toast(`${found.length} reagent line(s) imported from the manual.`);
+            });
+            const url = session.manualUrl && /^https?:\/\//i.test(session.manualUrl) ? session.manualUrl : '';
+            const issues = rows.filter(r => r.status !== 'ok' && r.status !== 'low').length;
+            return (
+                <div>
+                    <button onClick={onBack} className="text-blue-600 hover:underline mb-3">← All sessions</button>
+                    <div className="bg-white p-5 rounded-lg shadow mb-4 flex flex-wrap justify-between gap-3">
+                        <div>
+                            <p className="text-sm text-gray-500">{session.course}</p>
+                            <h2 className="text-2xl font-bold">{session.title}</h2>
+                            <p className="text-sm text-gray-600">{session.date} • {session.groups} group(s){session.students ? ` • ${session.students} students` : ''} • created by {session.createdBy}</p>
+                            {done && <p className="text-sm text-green-700 mt-1">🔒 Finalized by {session.finalizedBy} on {new Date(session.finalizedAt).toLocaleString()}</p>}
+                        </div>
+                        <div className="flex flex-wrap gap-2 items-start">
+                            {(canTeach && (!done || isAdmin)) && <button onClick={() => onEdit(session)} className="px-4 py-2 border rounded-lg">Edit</button>}
+                            {!done && canTeach && <button onClick={() => setShowRec(true)} disabled={!lines.length} className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-40">Reconcile &amp; Finalize</button>}
+                            {done && isAdmin && !askRevert && <button onClick={() => setAskRevert(true)} className="px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700">Reopen / Revert</button>}
+                            {!done && isAdmin && <ConfirmBtn label="Delete" onYes={delSession} cls="px-4 py-2 border border-red-300 text-red-700 rounded-lg" />}
+                        </div>
+                    </div>
+                    {askRevert && (
+                        <div className="bg-orange-50 border border-orange-200 p-4 rounded-lg mb-4">
+                            <p className="font-medium mb-2">Reopen this session? All deducted amounts are returned to inventory and the session unlocks.</p>
+                            <div className="flex gap-2"><input value={revertReason} onChange={e => setRevertReason(e.target.value)} placeholder="Reason (required)" className="flex-1 px-3 py-2 border rounded-lg" />
+                                <button onClick={revert} className="px-4 py-2 bg-orange-600 text-white rounded-lg">Confirm revert</button><button onClick={() => setAskRevert(false)} className="px-4 py-2 border rounded-lg">Cancel</button></div>
+                        </div>
+                    )}
+                    {err && <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
+                    <div className="grid lg:grid-cols-2 gap-4 items-start">
+                        <div className="bg-white p-5 rounded-lg shadow max-h-[80vh] overflow-auto">
+                            <h3 className="text-lg font-bold mb-2">📖 Lab Manual</h3>
+                            {session.manualText && <div className="text-sm text-gray-800" dangerouslySetInnerHTML={{ __html: renderMd(session.manualText) }} />}
+                            {url && <div className="mt-3"><a href={url} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline text-sm">Open manual in new tab ↗</a>
+                                <iframe src={embedUrl(url)} title="Lab manual" referrerPolicy="no-referrer" className="w-full h-[60vh] border rounded mt-2" /></div>}
+                            {!session.manualText && !url && <p className="text-gray-500 text-sm">No manual attached. Use Edit to paste protocol text or add a link.</p>}
+                        </div>
+                        <div className="bg-white p-5 rounded-lg shadow overflow-x-auto">
+                            <div className="flex justify-between items-center mb-2"><h3 className="text-lg font-bold">🧪 Bill of Materials</h3>
+                                {!done && canTeach && session.manualText && <button onClick={importManual} className="text-sm text-blue-600 hover:underline">⬇ Import reagents from manual</button>}
+                                {!done && issues > 0 && <span className="text-xs text-amber-700">{issues} line(s) need attention</span>}</div>
+                            {lines.length === 0 ? <p className="text-gray-500 text-sm mb-3">No reagents yet. Add the first one below.</p> : (
+                                <table className="w-full text-sm">
+                                    <thead><tr className="text-left border-b"><th className="p-1">Reagent</th><th className="p-1">/ group</th><th className="p-1">{done ? 'Planned → Actual' : 'Total planned'}</th><th className="p-1">{done ? 'Deducted from' : 'Inventory item'}</th><th className="p-1">{done ? 'Reason' : 'Status'}</th><th /></tr></thead>
+                                    <tbody>
+                                        {rows.map(r => (
+                                            <tr key={r.l.id} className="border-b align-top">
+                                                <td className="p-1 font-medium">{r.l.name}{r.l.casNumber && <div className="text-xs text-gray-500 font-normal">CAS {r.l.casNumber}</div>}</td>
+                                                <td className="p-1 whitespace-nowrap">{done || !canTeach ? fmt(r.l.amountPerGroup) : <input key={r.l.id + r.l.amountPerGroup} type="number" step="any" defaultValue={r.l.amountPerGroup} onBlur={e => { const v = parseFloat(e.target.value); if (v > 0 && v !== r.l.amountPerGroup) run(() => F.updateDoc(lineDoc(r.l.id), { amountPerGroup: v })); }} className="w-20 px-1 border rounded" />} {r.l.unit}</td>
+                                                <td className="p-1 whitespace-nowrap">{done ? `${fmt(r.l.plannedAmount)} → ${fmt(r.l.actualAmount)} ${r.l.unit}` : `${fmt(r.planned)} ${r.l.unit}`}</td>
+                                                <td className="p-1">{done ? <span>{r.l.finalCompoundName || '— (skipped)'}<div className="text-xs text-gray-500">{r.l.finalBatch}{r.l.deducted ? ` • −${fmt(r.l.deducted)} ${r.l.compoundUnit}` : ''}</div></span>
+                                                    : canTeach ? <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => run(() => F.updateDoc(lineDoc(r.l.id), { compoundId: id }))} placeholder="Unmatched — search to map" />
+                                                        : <span>{r.c ? compLabel(r.c) : '—'}</span>}</td>
+                                                <td className="p-1">{done ? <span className="text-xs">{r.l.reason}{r.l.note ? ` — ${r.l.note}` : ''}</span> : <Badge s={r.status} />}</td>
+                                                <td className="p-1">{!done && canTeach && <button onClick={() => run(() => F.deleteDoc(lineDoc(r.l.id)))} className="text-red-600" title="Remove">✕</button>}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            )}
+                            {!done && canTeach && (
+                                <div className="mt-4 pt-4 border-t grid grid-cols-6 gap-2 items-end">
+                                    <div className="col-span-3"><label className="text-xs text-gray-600">Reagent name (as in manual)</label><input value={nl.name} onChange={e => setNl({ ...nl, name: e.target.value })} className="w-full px-2 py-1 border rounded" placeholder="Ethanol 95%" /></div>
+                                    <div className="col-span-3"><label className="text-xs text-gray-600">CAS (optional)</label><input value={nl.casNumber} onChange={e => setNl({ ...nl, casNumber: e.target.value })} className="w-full px-2 py-1 border rounded" /></div>
+                                    <div className="col-span-2"><label className="text-xs text-gray-600">Amount per group</label><input type="number" step="any" value={nl.amountPerGroup} onChange={e => setNl({ ...nl, amountPerGroup: e.target.value })} className="w-full px-2 py-1 border rounded" /></div>
+                                    <div><label className="text-xs text-gray-600">Unit</label><select value={nl.unit} onChange={e => setNl({ ...nl, unit: e.target.value })} className="w-full px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div>
+                                    <div className="col-span-3"><label className="text-xs text-gray-600">Map to inventory (optional)</label><Combo options={opts} value={nl.compoundId} onChange={id => setNl({ ...nl, compoundId: id })} placeholder="Auto-match by name" /></div>
+                                    <button onClick={addLine} className="col-span-6 bg-blue-600 text-white py-2 rounded hover:bg-blue-700">Add reagent</button>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                    {showRec && <ReconcileModal session={session} lines={lines} compounds={compounds} who={who} toast={toast} onClose={() => setShowRec(false)} />}
+                </div>
+            );
+        };
+
+        // ===================== Sessions tab =====================
+        const SessionsTab = ({ sessions, sessionLines, compounds, isAdmin, canTeach, who, toast }) => {
+            const [selId, setSelId] = useState(null);
+            const [form, setForm] = useState(null); // null | {} (new) | session (edit)
+            const sel = sessions.find(s => s.id === selId);
+            const importJson = e => {
+                const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+                const r = new FileReader();
+                r.onload = async () => {
+                    try {
+                        const F = window.firestore; const arr = JSON.parse(r.result); let n = 0;
+                        for (const x of (Array.isArray(arr) ? arr : [arr])) {
+                            if (!x.course || !x.title || !(x.groups >= 1)) continue;
+                            const ref = await F.addDoc(F.collection(window.db, 'lab_sessions'), { course: x.course, title: x.title, date: x.date || today(), groups: x.groups, students: x.students || 0, manualText: x.manualText || '', manualUrl: x.manualUrl || '', status: 'planned', createdBy: who, createdAt: new Date().toISOString() });
+                            let o = Date.now();
+                            for (const l of (x.reagents || [])) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: ref.id, name: l.name, casNumber: l.casNumber || '', amountPerGroup: l.amountPerGroup, unit: l.unit, compoundId: '', order: o++ });
+                            n++;
+                        }
+                        toast(`${n} session(s) imported.`);
+                    } catch (err) { alert('Import failed: ' + err.message); }
+                };
+                r.readAsText(file);
+            };
+            const linesOf = id => sessionLines.filter(l => l.sessionId === id).sort((a, b) => (a.order || 0) - (b.order || 0));
+            const sorted = [...sessions].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+            return (
+                <div>
+                    {sel ? <SessionDetail session={sel} lines={linesOf(sel.id)} compounds={compounds} isAdmin={isAdmin} canTeach={canTeach} who={who} toast={toast} onBack={() => setSelId(null)} onEdit={s => setForm(s)} /> : (
+                        <div>
+                            <div className="flex justify-between items-center mb-4">
+                                <h2 className="text-2xl font-bold">Lab Sessions &amp; Manuals</h2>
+                                <div className="flex gap-2">
+                                    {isAdmin && <label className="px-4 py-2 border rounded-lg cursor-pointer hover:bg-gray-50" title="Import a sessions .json (see sample_sessions.json)">Import sessions (.json)<input type="file" accept=".json" className="hidden" onChange={importJson} /></label>}
+                                    {canTeach && <button onClick={() => setForm({})} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700">+ New Session</button>}
+                                </div>
+                            </div>
+                            {sorted.length === 0 ? <div className="bg-white p-8 rounded-lg shadow text-center text-gray-500">No lab sessions yet.</div> : (
+                                <div className="grid md:grid-cols-2 gap-4">
+                                    {sorted.map(s => {
+                                        const ls = linesOf(s.id); const rows = analyze(ls, s.groups, compounds);
+                                        const cnt = k => rows.filter(r => r.status === k).length;
+                                        return (
+                                            <div key={s.id} onClick={() => setSelId(s.id)} className="bg-white p-5 rounded-lg shadow cursor-pointer hover:shadow-lg">
+                                                <div className="flex justify-between"><div><p className="text-sm text-gray-500">{s.course}</p><h3 className="text-lg font-bold">{s.title}</h3></div>
+                                                    <span className={`h-fit px-3 py-1 rounded-full text-xs ${s.status === 'finalized' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'}`}>{s.status === 'finalized' ? '🔒 Finalized' : 'Planned'}</span></div>
+                                                <p className="text-sm text-gray-600 mt-2">{s.date} • {s.groups} group(s) • {ls.length} reagent line(s)</p>
+                                                {s.status !== 'finalized' && ls.length > 0 && <div className="mt-2 flex gap-2 flex-wrap text-xs">
+                                                    {cnt('unmatched') > 0 && <span className="text-amber-700">{cnt('unmatched')} unmatched</span>}
+                                                    {cnt('insufficient') > 0 && <span className="text-red-700">{cnt('insufficient')} insufficient</span>}
+                                                    {cnt('low') > 0 && <span className="text-orange-700">{cnt('low')} low</span>}
+                                                    {rows.every(r => r.status === 'ok') && <span className="text-green-700">All reagents in stock</span>}</div>}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+                    )}
+                    {form && <SessionForm session={form.id ? form : null} who={who} toast={toast} onClose={() => setForm(null)} />}
+                </div>
+            );
+        };
+
+        // ===================== Audit log + exports =====================
+        const AuditTab = ({ logs, compounds, sessions, sessionLines }) => {
+            const [from, setFrom] = useState(''); const [to, setTo] = useState('');
+            const [type, setType] = useState(''); const [q, setQ] = useState(''); const [report, setReport] = useState('audit');
+            const rows = logs.filter(l => (!from || l.ts.slice(0, 10) >= from) && (!to || l.ts.slice(0, 10) <= to) && (!type || l.type === type)
+                && (!q || norm([l.teacher, l.sessionTitle, l.course, l.manualName, l.compoundName, l.reason, l.note].join(' ')).includes(norm(q))));
+            const sheets = () => {
+                const audit = [['Timestamp', 'Type', 'Teacher', 'Course', 'Session', 'Manual reagent', 'Inventory item', 'Batch', 'Unit', 'Planned', 'Actual', 'Delta (actual − planned)', 'Deducted (inventory unit)', 'Inventory unit', 'Reason', 'Note'],
+                    ...rows.map(l => [l.ts, TYPE_LABEL[l.type] || l.type, l.teacher, l.course, l.sessionTitle, l.manualName, l.compoundName, l.batch, l.unit, l.planned, l.actual, l.delta, l.deducted ?? '', l.compoundUnit || '', l.reason, l.note])];
+                const g = {};
+                rows.filter(l => (l.type === 'deduction' || l.type === 'revert') && l.deducted).forEach(l => {
+                    const k = (l.compoundName || l.manualName) + '|' + l.compoundUnit;
+                    const e = g[k] = g[k] || { name: l.compoundName || l.manualName, unit: l.compoundUnit, total: 0, sessions: new Set() };
+                    e.total = rnd(e.total + l.deducted); e.sessions.add(l.sessionId);
+                });
+                const cons = [['Reagent', 'Total consumed', 'Unit', 'Sessions'], ...Object.values(g).sort((a, b) => a.name.localeCompare(b.name)).map(e => [e.name, e.total, e.unit, e.sessions.size])];
+                const st = {};
+                const ent = (name, cas, unit, supplier) => (st[norm(name) + '|' + unit] = st[norm(name) + '|' + unit] || { name, cas, unit, supplier, avail: 0, init: 0, demand: 0 });
+                compounds.forEach(c => { const e = ent(c.name, c.casNumber, c.unit, c.supplier); e.avail = rnd(e.avail + (isPast(c) ? 0 : c.currentAmount)); e.init += c.initialAmount; });
+                sessions.filter(s => s.status !== 'finalized').forEach(s => analyze(sessionLines.filter(l => l.sessionId === s.id), s.groups, compounds).forEach(r => {
+                    if (r.c && r.need !== null) ent(r.c.name, r.c.casNumber, r.c.unit, r.c.supplier).demand = rnd(ent(r.c.name, r.c.casNumber, r.c.unit, r.c.supplier).demand + r.need);
+                    else if (!r.c) { const e = ent(r.l.name, r.l.casNumber, r.l.unit, ''); e.demand = rnd(e.demand + r.planned); }
+                }));
+                const restock = [['Reagent', 'CAS', 'Unit', 'Usable stock', 'Planned demand (open sessions)', 'Shortfall', 'Reason', 'Suggested order qty', 'Supplier'],
+                    ...Object.values(st).map(e => { const short = Math.max(0, rnd(e.demand - e.avail)); const low = e.init > 0 && e.avail < 0.2 * e.init; return { e, short, low }; })
+                        .filter(x => x.short > 0 || x.low).map(({ e, short, low }) => [e.name, e.cas, e.unit, e.avail, e.demand, short, short > 0 ? 'Short for planned sessions' : 'Low / expired stock', short > 0 ? short : rnd(e.init - e.avail), e.supplier])];
+                return { audit, cons, restock };
+            };
+            const stamp = today();
+            const exportXlsx = () => {
+                const s = sheets(); const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s.audit), 'Audit Log');
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s.cons), 'Consumption Summary');
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s.restock), 'Restock Request');
+                XLSX.writeFile(wb, `Lab_Usage_Report_${stamp}.xlsx`);
+            };
+            const exportCsv = () => {
+                const s = sheets(); const aoa = report === 'audit' ? s.audit : report === 'cons' ? s.cons : s.restock;
+                download(new Blob(['﻿' + XLSX.utils.sheet_to_csv(XLSX.utils.aoa_to_sheet(aoa))], { type: 'text/csv;charset=utf-8' }), `Lab_${report}_${stamp}.csv`);
+            };
+            return (
+                <div>
+                    <div className="bg-white p-4 rounded-lg shadow mb-4 flex flex-wrap gap-3 items-end">
+                        <div><label className="text-xs text-gray-600 block">From</label><input type="date" value={from} onChange={e => setFrom(e.target.value)} className="px-2 py-1 border rounded" /></div>
+                        <div><label className="text-xs text-gray-600 block">To</label><input type="date" value={to} onChange={e => setTo(e.target.value)} className="px-2 py-1 border rounded" /></div>
+                        <div><label className="text-xs text-gray-600 block">Type</label><select value={type} onChange={e => setType(e.target.value)} className="px-2 py-1 border rounded"><option value="">All</option>{Object.entries(TYPE_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>
+                        <div className="flex-1 min-w-[10rem]"><label className="text-xs text-gray-600 block">Search</label><input value={q} onChange={e => setQ(e.target.value)} placeholder="teacher, session, reagent, note…" className="w-full px-2 py-1 border rounded" /></div>
+                        <div><label className="text-xs text-gray-600 block">CSV report</label><select value={report} onChange={e => setReport(e.target.value)} className="px-2 py-1 border rounded"><option value="audit">Audit log</option><option value="cons">Consumption summary</option><option value="restock">Restock request</option></select></div>
+                        <button onClick={exportCsv} className="bg-gray-700 text-white px-4 py-2 rounded hover:bg-gray-800">Export CSV</button>
+                        <button onClick={exportXlsx} className="bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700">Export Excel (3 sheets)</button>
+                    </div>
+                    <div className="bg-white rounded-lg shadow overflow-x-auto">
+                        <table className="w-full text-sm">
+                            <thead><tr className="text-left border-b bg-gray-50"><th className="p-2">When</th><th className="p-2">Type</th><th className="p-2">Teacher</th><th className="p-2">Session</th><th className="p-2">Reagent → Inventory item</th><th className="p-2">Planned</th><th className="p-2">Actual</th><th className="p-2">Δ</th><th className="p-2">Reason / note</th></tr></thead>
+                            <tbody>
+                                {rows.slice(0, 500).map(l => (
+                                    <tr key={l.id} className="border-b align-top">
+                                        <td className="p-2 whitespace-nowrap">{new Date(l.ts).toLocaleString()}</td>
+                                        <td className="p-2">{TYPE_LABEL[l.type] || l.type}</td>
+                                        <td className="p-2">{l.teacher}</td>
+                                        <td className="p-2">{l.sessionTitle}<div className="text-xs text-gray-500">{l.course}</div></td>
+                                        <td className="p-2">{l.manualName}{l.compoundName && l.compoundName !== l.manualName ? ` → ${l.compoundName}` : ''}<div className="text-xs text-gray-500">{l.batch}</div></td>
+                                        <td className="p-2 whitespace-nowrap">{fmt(l.planned)} {l.unit}</td>
+                                        <td className="p-2 whitespace-nowrap">{fmt(l.actual)} {l.unit}</td>
+                                        <td className={`p-2 whitespace-nowrap ${l.delta > 0 ? 'text-red-600' : l.delta < 0 ? 'text-blue-600' : ''}`}>{l.delta > 0 ? '+' : ''}{fmt(l.delta)}</td>
+                                        <td className="p-2">{l.reason}{l.note ? ` — ${l.note}` : ''}</td>
+                                    </tr>
+                                ))}
+                                {rows.length === 0 && <tr><td colSpan="9" className="p-6 text-center text-gray-500">No audit entries match.</td></tr>}
+                            </tbody>
+                        </table>
+                        {rows.length > 500 && <p className="p-3 text-xs text-gray-500">Showing the latest 500 of {rows.length}. Exports include all matching entries.</p>}
+                    </div>
+                </div>
+            );
+        };
+
+
+        const App = () => {
+            const [loading, setLoading] = useState(true);
+            const [user, setUser] = useState(null);
+            const [isNewUser, setIsNewUser] = useState(false);
+            const [email, setEmail] = useState('');
+            const [password, setPassword] = useState('');
+            const [confirmPassword, setConfirmPassword] = useState('');
+            const [error, setError] = useState('');
+            const [tab, setTab] = useState('search');
+            const [compounds, setCompounds] = useState([]);
+            const [deletedCompounds, setDeletedCompounds] = useState([]);
+            const [search, setSearch] = useState('');
+            const [selected, setSelected] = useState(null);
+            const [showUsage, setShowUsage] = useState(false);
+            const [showEmptyBottle, setShowEmptyBottle] = useState(false);
+            const [showExport, setShowExport] = useState(false);
+            const [showDuplicate, setShowDuplicate] = useState(false);
+            const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+            const [showSuccess, setShowSuccess] = useState(false);
+            const [successMessage, setSuccessMessage] = useState('');
+            const [compoundToDelete, setCompoundToDelete] = useState(null);
+            const [duplicateData, setDuplicateData] = useState(null);
+            const [usage, setUsage] = useState({ amount: '', userName: '', purpose: '' });
+            const [emptyBottleData, setEmptyBottleData] = useState({ userName: '', purpose: '' });
+            const [reg, setReg] = useState({ batchNo: '', name: '', casNumber: '', initialAmount: '', unit: 'g', location: '', purchaseDate: '', expiryDate: '', cost: '', supplier: '', deliveryCompany: '', registeredBy: '' });
+            const [period, setPeriod] = useState('all');
+            const [year, setYear] = useState(new Date().getFullYear());
+            const [month, setMonth] = useState(1);
+            const [quarter, setQuarter] = useState(1);
+            const [sessions, setSessions] = useState([]);
+            const [sessionLines, setSessionLines] = useState([]);
+            const [auditLogs, setAuditLogs] = useState([]);
+            const [syncError, setSyncError] = useState('');
+            const [showRole, setShowRole] = useState(false);
+            const [editC, setEditC] = useState(null);
+            const [me, setMe] = useState(() => { try { return JSON.parse(sessionStorage.getItem('labRole')) || { role: 'viewer', name: '' }; } catch (e) { return { role: 'viewer', name: '' }; } });
+            const isAdmin = me.role === 'admin';
+            const canTeach = isAdmin || me.role === 'teacher';
+            const who = me.name || (user && user.email) || '';
+
+            useEffect(() => {
+                const unsubscribe = window.firebaseAuth.onAuthStateChanged(window.auth, (currentUser) => {
+                    setUser(currentUser);
+                    setLoading(false);
+                });
+                return () => unsubscribe();
+            }, []);
+
+            useEffect(() => {
+                if (user) {
+                    // Listen to compounds collection in real-time
+                    const q = window.firestore.query(
+                        window.firestore.collection(window.db, 'compounds'),
+                        window.firestore.orderBy('registrationDate', 'desc')
+                    );
+                    const unsubscribe = window.firestore.onSnapshot(q, (snapshot) => {
+                        const data = snapshot.docs.map(doc => {
+                            const docData = doc.data();
+                            return { 
+                                id: doc.id, 
+                                ...docData,
+                                usageHistory: docData.usageHistory || []
+                            };
+                        });
+                        console.log('Loaded compounds:', data.length);
+                        setCompounds(data);
+                    }, (error) => {
+                        console.error('Error loading compounds:', error);
+                        alert('Error loading data: ' + error.message);
+                    });
+
+                    // Listen to deleted compounds
+                    const qDeleted = window.firestore.query(window.firestore.collection(window.db, 'deletedCompounds'));
+                    const unsubscribeDeleted = window.firestore.onSnapshot(qDeleted, (snapshot) => {
+                        const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                        setDeletedCompounds(data);
+                    });
+
+                    // Lab sessions, BOM lines and audit log
+                    const onErr = (e) => { console.error(e); setSyncError(e.message); };
+                    const F = window.firestore;
+                    const unsubSessions = F.onSnapshot(F.collection(window.db, 'lab_sessions'), snap => setSessions(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr);
+                    const unsubLines = F.onSnapshot(F.collection(window.db, 'session_reagents'), snap => setSessionLines(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr);
+                    const unsubAudit = F.onSnapshot(F.query(F.collection(window.db, 'usage_audit_logs'), F.orderBy('ts', 'desc'), F.limit(5000)), snap => setAuditLogs(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr);
+
+                    return () => {
+                        unsubscribe();
+                        unsubscribeDeleted();
+                        unsubSessions();
+                        unsubLines();
+                        unsubAudit();
+                    };
+                }
+            }, [user]);
+
+            const handleAuth = async (e) => {
+                e.preventDefault();
+                setError('');
+                try {
+                    if (isNewUser) {
+                        if (password !== confirmPassword) {
+                            setError('Passwords do not match');
+                            return;
+                        }
+                        if (password.length < 6) {
+                            setError('Password must be at least 6 characters');
+                            return;
+                        }
+                        await window.firebaseAuth.createUserWithEmailAndPassword(window.auth, email, password);
+                        showSuccessNotification('Account created successfully!');
+                    } else {
+                        await window.firebaseAuth.signInWithEmailAndPassword(window.auth, email, password);
+                        showSuccessNotification('Logged in successfully!');
+                    }
+                } catch (err) {
+                    console.error('Auth error:', err);
+                    setError(err.message);
+                }
+            };
+
+            const applyRole = (r, msg) => {
+                setMe(r); sessionStorage.setItem('labRole', JSON.stringify(r)); setShowRole(false);
+                if ((tab === 'register' && r.role !== 'admin') || ((tab === 'sessions' || tab === 'audit') && r.role === 'viewer')) setTab('search');
+                showSuccessNotification(msg || (r.role === 'viewer' ? 'Viewer mode' : `Signed in as ${r.role}: ${r.name}`));
+            };
+
+            const logout = async () => {
+                sessionStorage.removeItem('labRole'); setMe({ role: 'viewer', name: '' });
+                await window.firebaseAuth.signOut(window.auth);
+                showSuccessNotification('Logged out successfully!');
+            };
+
+            const showSuccessNotification = (message) => {
+                setSuccessMessage(message);
+                setShowSuccess(true);
+                setTimeout(() => setShowSuccess(false), 3000);
+            };
+
+            const status = (c) => {
+                const days = Math.floor((new Date(c.expiryDate) - new Date()) / 86400000);
+                const pct = (c.currentAmount / c.initialAmount) * 100;
+                if (days < 0) return { t: 'expired', m: 'EXPIRED' };
+                if (days < 30) return { t: 'warning', m: `Expires in ${days} days` };
+                if (pct < 20) return { t: 'low', m: 'Low Stock' };
+                return { t: 'good', m: 'Good' };
+            };
+
+            const handleNameChange = (name) => {
+                setReg({...reg, name});
+                const existing = compounds.find(c => c.name.toLowerCase() === name.toLowerCase());
+                if (existing) {
+                    setReg({ ...reg, name, casNumber: existing.casNumber, location: existing.location, supplier: existing.supplier, deliveryCompany: existing.deliveryCompany, registeredBy: existing.registeredBy });
+                }
+            };
+
+            const recordUsage = async () => {
+                if (!usage.amount || !usage.userName || !usage.purpose) return alert('Fill all fields');
+                const amt = parseFloat(usage.amount);
+                if (amt > selected.currentAmount) return alert('Usage amount exceeds available stock!');
+                
+                try {
+                    const newHistory = [...(selected.usageHistory || []), {
+                        date: new Date().toISOString().split('T')[0],
+                        amount: amt,
+                        user: usage.userName,
+                        purpose: usage.purpose
+                    }];
+
+                    await window.firestore.updateDoc(window.firestore.doc(window.db, 'compounds', selected.id), {
+                        currentAmount: selected.currentAmount - amt,
+                        usageHistory: newHistory
+                    });
+
+                    setShowUsage(false);
+                    setUsage({ amount: '', userName: '', purpose: '' });
+                    setSelected(null);
+                    showSuccessNotification('Usage recorded successfully!');
+                } catch (error) {
+                    console.error('Error recording usage:', error);
+                    alert('Error: ' + error.message);
+                }
+            };
+
+            const handleEmptyBottle = (compound) => {
+                setSelected(compound);
+                setShowEmptyBottle(true);
+            };
+
+            const recordEmptyBottle = async () => {
+                if (!emptyBottleData.userName || !emptyBottleData.purpose) return alert('Fill all fields');
+                
+                try {
+                    const amt = selected.currentAmount;
+                    const newHistory = [...(selected.usageHistory || []), {
+                        date: new Date().toISOString().split('T')[0],
+                        amount: amt,
+                        user: emptyBottleData.userName,
+                        purpose: emptyBottleData.purpose + ' (Empty Bottle)'
+                    }];
+
+                    await window.firestore.updateDoc(window.firestore.doc(window.db, 'compounds', selected.id), {
+                        currentAmount: 0,
+                        usageHistory: newHistory
+                    });
+
+                    setShowEmptyBottle(false);
+                    setEmptyBottleData({ userName: '', purpose: '' });
+                    setSelected(null);
+                    showSuccessNotification('Empty bottle recorded! Current amount set to 0.');
+                } catch (error) {
+                    console.error('Error recording empty bottle:', error);
+                    alert('Error: ' + error.message);
+                }
+            };
+
+            const checkDuplicate = () => {
+                if (!reg.name || !reg.initialAmount || !reg.location || !reg.purchaseDate || !reg.expiryDate || !reg.registeredBy) return alert('Fill all required fields');
+                const existing = compounds.find(c => c.name.toLowerCase() === reg.name.toLowerCase() && c.casNumber === reg.casNumber);
+                if (existing) { setDuplicateData(existing); setShowDuplicate(true); } else registerCompound();
+            };
+
+            const registerCompound = async (isNew = true) => {
+                try {
+                    const nc = {
+                        name: reg.name,
+                        batchNo: reg.batchNo,
+                        casNumber: reg.casNumber,
+                        currentAmount: parseFloat(reg.initialAmount),
+                        initialAmount: parseFloat(reg.initialAmount),
+                        unit: reg.unit,
+                        location: reg.location,
+                        purchaseDate: reg.purchaseDate,
+                        expiryDate: reg.expiryDate,
+                        cost: parseFloat(reg.cost) || 0,
+                        supplier: reg.supplier,
+                        deliveryCompany: reg.deliveryCompany,
+                        registeredBy: reg.registeredBy,
+                        registrationDate: new Date().toISOString().split('T')[0],
+                        usageHistory: []
+                    };
+
+                    if (!isNew && duplicateData) {
+                        await window.firestore.updateDoc(window.firestore.doc(window.db, 'compounds', duplicateData.id), {
+                            currentAmount: duplicateData.currentAmount + nc.currentAmount,
+                            initialAmount: duplicateData.initialAmount + nc.initialAmount,
+                            cost: duplicateData.cost + nc.cost
+                        });
+                        showSuccessNotification('✅ Stock updated! Added to existing compound.');
+                    } else {
+                        await window.firestore.addDoc(window.firestore.collection(window.db, 'compounds'), nc);
+                        showSuccessNotification('✅ New compound registered successfully!');
+                    }
+
+                    setShowDuplicate(false);
+                    setDuplicateData(null);
+                    setTab('search');
+                    setReg({ batchNo: '', name: '', casNumber: '', initialAmount: '', unit: 'g', location: '', purchaseDate: '', expiryDate: '', cost: '', supplier: '', deliveryCompany: '', registeredBy: '' });
+                } catch (error) {
+                    console.error('Error registering compound:', error);
+                    alert('Error: ' + error.message);
+                }
+            };
+
+            const confirmDelete = (compound) => { setCompoundToDelete(compound); setShowDeleteConfirm(true); };
+
+            const deleteCompound = async () => {
+                try {
+                    const deletedItem = {
+                        ...compoundToDelete,
+                        deletedDate: new Date().toISOString().split('T')[0],
+                        deletedBy: user.email,
+                        reason: status(compoundToDelete).t === 'expired' ? 'Expired' : 'Removed by admin'
+                    };
+
+                    await window.firestore.addDoc(window.firestore.collection(window.db, 'deletedCompounds'), deletedItem);
+                    await window.firestore.deleteDoc(window.firestore.doc(window.db, 'compounds', compoundToDelete.id));
+
+                    setShowDeleteConfirm(false);
+                    setCompoundToDelete(null);
+                    showSuccessNotification('Compound deleted and archived!');
+                } catch (error) {
+                    console.error('Error deleting compound:', error);
+                    alert('Error: ' + error.message);
+                }
+            };
+
+            const exportExcel = () => {
+                const filtered = compounds.filter(c => {
+                    const d = new Date(c.registrationDate);
+                    const y = d.getFullYear(); const m = d.getMonth() + 1; const q = Math.ceil(m / 3);
+                    if (period === 'all') return true;
+                    if (period === 'yearly') return y === year;
+                    if (period === 'monthly') return y === year && m === month;
+                    if (period === 'quarterly') return y === year && q === quarter;
+                    return true;
+                });
+                if (filtered.length === 0) return alert('No data for period!');
+
+                const regData = [
+                    ['Laboratory Chemical Inventory - Registration Information'],
+                    [`Generated: ${new Date().toLocaleString()}`],
+                    [`Period: ${period === 'all' ? 'All Time' : period === 'yearly' ? `Year ${year}` : period === 'monthly' ? `${year}-${String(month).padStart(2, '0')}` : `Q${quarter} ${year}`}`],
+                    [], ['Compound Name', 'CAS Number', 'Current Amount', 'Initial Amount', 'Unit', 'Location', 'Purchase Date', 'Expiry Date', 'Cost (UZS)', 'Supplier', 'Delivery Company', 'Registered By', 'Registration Date', 'Status']
+                ];
+                filtered.forEach(c => regData.push([c.name, c.casNumber, c.currentAmount, c.initialAmount, c.unit, c.location, c.purchaseDate, c.expiryDate, c.cost.toLocaleString(), c.supplier, c.deliveryCompany, c.registeredBy, c.registrationDate, status(c).m]));
+
+                const usageData = [['Laboratory Chemical Inventory - Usage Records'], [`Generated: ${new Date().toLocaleString()}`], [], ['Compound Name', 'CAS Number', 'Total used amount', 'Unit', 'Purpose']];
+                filtered.forEach(c => {
+                    if (c.usageHistory && c.usageHistory.length > 0) {
+                        const totalUsed = c.usageHistory.reduce((sum, u) => sum + u.amount, 0);
+                        const purposeList = c.usageHistory.map((u, idx) => `${idx + 1}. ${u.date} ${u.user}, ${u.purpose}, ${u.amount} ${c.unit}`).join('; ');
+                        usageData.push([c.name, c.casNumber, totalUsed, c.unit, purposeList]);
+                    }
+                });
+                if (usageData.length === 5) usageData.push(['No usage records found for this period']);
+
+                const expiredData = [['Laboratory Chemical Inventory - Expired/Deleted Compounds'], [`Generated: ${new Date().toLocaleString()}`], [], ['Compound Name', 'CAS Number', 'Last Amount', 'Unit', 'Location', 'Purchase Date', 'Expiry Date', 'Deleted Date', 'Deleted By', 'Reason', 'Supplier']];
+                deletedCompounds.forEach(c => expiredData.push([c.name, c.casNumber, c.currentAmount, c.unit, c.location, c.purchaseDate, c.expiryDate, c.deletedDate, c.deletedBy, c.reason, c.supplier]));
+                if (expiredData.length === 5) expiredData.push(['No expired/deleted compounds']);
+
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(regData), 'Registration Info');
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(usageData), 'Usage Records');
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(expiredData), 'Expired Compounds');
+                XLSX.writeFile(wb, `Lab_Inventory_${period}_${new Date().toISOString().split('T')[0]}.xlsx`);
+                setShowExport(false);
+                showSuccessNotification('Excel file exported successfully!');
+            };
+
+            const filtered = compounds.filter(c => c.name.toLowerCase().includes(search.toLowerCase()) || c.casNumber.includes(search) || c.location.toLowerCase().includes(search.toLowerCase()));
+
+            if (loading) return (
+                <div className="min-h-screen bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
+                    <div className="text-white text-2xl">Loading...</div>
+                </div>
+            );
+
+            if (!user) return (
+                <div className="min-h-screen bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center p-4">
+                    <div className="bg-white rounded-lg shadow-2xl p-8 w-full max-w-md">
+                        <div className="text-center mb-6">
+                            <h1 className="text-3xl font-bold">Lab Inventory System</h1>
+                            <p className="text-gray-600 mt-2">☁️ Cloud-Based Version</p>
+                        </div>
+                        <form onSubmit={handleAuth} className="space-y-4">
+                            <div>
+                                <label className="block text-sm font-medium mb-2">Email</label>
+                                <input type="email" value={email} onChange={e => { setEmail(e.target.value); setError(''); }} className="w-full px-4 py-2 border rounded-lg" required />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium mb-2">Password</label>
+                                <input type="password" value={password} onChange={e => { setPassword(e.target.value); setError(''); }} className="w-full px-4 py-2 border rounded-lg" required />
+                            </div>
+                            {isNewUser && (
+                                <div>
+                                    <label className="block text-sm font-medium mb-2">Confirm Password</label>
+                                    <input type="password" value={confirmPassword} onChange={e => { setConfirmPassword(e.target.value); setError(''); }} className="w-full px-4 py-2 border rounded-lg" required />
+                                </div>
+                            )}
+                            {error && <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-2 rounded text-sm">{error}</div>}
+                            <button type="submit" className="w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700 font-medium">
+                                {isNewUser ? 'Create Account' : 'Sign In'}
+                            </button>
+                        </form>
+                        <div className="mt-4 text-center">
+                            <button onClick={() => setIsNewUser(!isNewUser)} className="text-blue-600 hover:underline text-sm">
+                                {isNewUser ? 'Already have an account? Sign in' : 'Need an account? Create one'}
+                            </button>
+                        </div>
+                        <div className="mt-6 p-4 bg-blue-50 rounded text-sm text-gray-700">
+                            <p className="font-medium mb-1">✨ Cloud Benefits:</p>
+                            <p>• Access from any device</p>
+                            <p>• Automatic backups</p>
+                            <p>• Real-time sync</p>
+                            <p>• Multi-user support</p>
+                        </div>
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="min-h-screen bg-gray-50">
+                    {showSuccess && (
+                        <div className="fixed top-4 right-4 z-50 bg-green-500 text-white px-6 py-4 rounded-lg shadow-lg animate-bounce">
+                            <div className="flex items-center gap-3">
+                                <span className="text-2xl">✅</span>
+                                <span className="font-medium">{successMessage}</span>
+                            </div>
+                        </div>
+                    )}
+
+                    <div className="bg-blue-600 text-white p-6">
+                        <div className="max-w-7xl mx-auto flex justify-between items-center">
+                            <div>
+                                <h1 className="text-3xl font-bold">Lab Inventory System ☁️</h1>
+                                <p className="text-blue-100 text-sm">Cloud-based • Real-time sync • {compounds.length} compounds</p>
+                            </div>
+                            <div className="flex items-center gap-4">
+                                <div className="text-right">
+                                    <p className="text-sm text-blue-100">Logged in as</p>
+                                    <p className="font-medium">{user.email}</p>
+                                </div>
+                                <button onClick={() => setShowRole(true)} className="bg-white text-blue-700 px-4 py-2 rounded hover:bg-blue-50" title="Switch role">{me.role === 'admin' ? '🛡 Admin' : me.role === 'teacher' ? '🎓 Teacher' : '👁 Viewer'}{me.name ? ` · ${me.name}` : ''}</button>
+                                <button onClick={logout} className="bg-blue-700 px-4 py-2 rounded hover:bg-blue-800">Logout</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    {syncError && <div className="bg-red-50 border-b border-red-200 text-red-700 px-6 py-2 text-sm">Cloud sync problem: {syncError} — publish the rules from firestore.rules in the Firebase console.</div>}
+                    <div className="bg-white border-b">
+                        <div className="max-w-7xl mx-auto px-6 flex justify-between items-center">
+                            <div className="flex gap-1">
+                                <button onClick={() => setTab('search')} className={`px-6 py-4 font-medium ${tab === 'search' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Search</button>
+                                {isAdmin && <button onClick={() => setTab('register')} className={`px-6 py-4 font-medium ${tab === 'register' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Register</button>}
+                                {canTeach && <button onClick={() => setTab('sessions')} className={`px-6 py-4 font-medium ${tab === 'sessions' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Lab Sessions &amp; Manuals</button>}
+                                {canTeach && <button onClick={() => setTab('audit')} className={`px-6 py-4 font-medium ${tab === 'audit' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Audit Log</button>}
+                            </div>
+                            <button onClick={() => setShowExport(true)} className="bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700 my-2">Export Excel</button>
+                        </div>
+                    </div>
+
+                    <div className="max-w-7xl mx-auto p-6">
+                        {tab === 'search' && (
+                            <div>
+                                <div className="bg-white p-4 rounded-lg shadow mb-6">
+                                    <input type="text" placeholder="Search..." value={search} onChange={e => setSearch(e.target.value)} className="w-full px-4 py-2 border rounded-lg" />
+                                </div>
+                                {filtered.length === 0 ? <div className="bg-white p-8 rounded-lg shadow text-center text-gray-500">No compounds found</div> : (
+                                    <div className="grid gap-4">
+                                        {filtered.map(c => {
+                                            const st = status(c);
+                                            const isExpired = st.t === 'expired';
+                                            const isEmpty = c.currentAmount === 0;
+                                            return (
+                                                <div key={c.id} className={`bg-white p-6 rounded-lg shadow ${isExpired ? 'border-2 border-red-500' : isEmpty ? 'border-2 border-gray-400' : ''}`}>
+                                                    <div className="flex justify-between mb-4">
+                                                        <div><h3 className="text-xl font-bold">{c.name}</h3><p className="text-sm text-gray-600">CAS: {c.casNumber}</p></div>
+                                                        <div className="flex items-center gap-2">
+                                                            <span className={`px-3 py-1 rounded-full text-sm ${st.t === 'expired' ? 'bg-red-100 text-red-800' : st.t === 'warning' ? 'bg-yellow-100 text-yellow-800' : st.t === 'low' ? 'bg-orange-100 text-orange-800' : 'bg-green-100 text-green-800'}`}>{st.m}</span>
+                                                            {isEmpty && <span className="px-3 py-1 rounded-full text-sm bg-gray-100 text-gray-800">EMPTY</span>}
+                                                            {isAdmin && <button onClick={() => setEditC(c)} className="bg-gray-600 text-white px-3 py-1 rounded text-sm hover:bg-gray-700">Edit</button>}
+                                                            {isAdmin && <button onClick={() => confirmDelete(c)} className="bg-red-600 text-white px-3 py-1 rounded text-sm hover:bg-red-700">Delete</button>}
+                                                        </div>
+                                                    </div>
+                                                    <div className="grid md:grid-cols-2 gap-4 mb-4 text-sm">
+                                                        <div><p><strong>Available:</strong> <span className="text-blue-600 font-bold">{c.currentAmount} {c.unit}</span> / {c.initialAmount} {c.unit}</p><p><strong>Location:</strong> {c.location}</p><p><strong>Purchased:</strong> {c.purchaseDate}</p><p><strong>Batch:</strong> {batchRef(c)}</p></div>
+                                                        <div><p><strong>Expires:</strong> {c.expiryDate}</p><p><strong>Cost:</strong> {c.cost.toLocaleString()} UZS</p><p><strong>Supplier:</strong> {c.supplier}</p></div>
+                                                    </div>
+                                                    {c.usageHistory && c.usageHistory.length > 0 && (
+                                                        <div className="mt-4 pt-4 border-t"><h4 className="font-medium mb-2">Recent Usage:</h4>
+                                                        {c.usageHistory.slice(-3).reverse().map((u, i) => <p key={i} className="text-sm text-gray-600">{u.date} - {u.user}: {u.purpose} (-{u.amount} {c.unit})</p>)}</div>
+                                                    )}
+                                                    {!isExpired && !isEmpty && canTeach && (
+                                                        <div className="flex gap-2 mt-4">
+                                                            <button onClick={() => { setSelected(c); setShowUsage(true); }} className="flex-1 bg-blue-600 text-white py-2 rounded hover:bg-blue-700">Record Usage</button>
+                                                            {isAdmin && <button onClick={() => handleEmptyBottle(c)} className="flex-1 bg-orange-600 text-white py-2 rounded hover:bg-orange-700">Empty Bottle</button>}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {tab === 'register' && (
+                            <div className="bg-white p-6 rounded-lg shadow">
+                                <h2 className="text-2xl font-bold mb-6">Register New Compound</h2>
+                                <div className="grid md:grid-cols-2 gap-4">
+                                    <div><label className="block text-sm font-medium mb-2">Compound Name *</label>
+                                    <input type="text" value={reg.name} onChange={e => handleNameChange(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Type name..." />
+                                    <p className="text-xs text-gray-500 mt-1">Auto-fills if exists</p></div>
+                                    <div><label className="block text-sm font-medium mb-2">CAS Number</label>
+                                    <input type="text" value={reg.casNumber} onChange={e => setReg({...reg, casNumber: e.target.value})} className="w-full px-3 py-2 border rounded-lg bg-blue-50" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Initial Amount *</label>
+                                    <div className="flex gap-2">
+                                        <input type="number" value={reg.initialAmount} onChange={e => setReg({...reg, initialAmount: e.target.value})} className="flex-1 px-3 py-2 border rounded-lg" />
+                                        <select value={reg.unit} onChange={e => setReg({...reg, unit: e.target.value})} className="px-3 py-2 border rounded-lg">
+                                            <option>g</option><option>kg</option><option>mg</option><option>mL</option><option>L</option><option>pcs</option>
+                                        </select>
+                                    </div></div>
+                                    <div><label className="block text-sm font-medium mb-2">Location *</label>
+                                    <input type="text" value={reg.location} onChange={e => setReg({...reg, location: e.target.value})} className="w-full px-3 py-2 border rounded-lg bg-blue-50" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Purchase Date *</label>
+                                    <input type="date" value={reg.purchaseDate} onChange={e => setReg({...reg, purchaseDate: e.target.value})} className="w-full px-3 py-2 border rounded-lg" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Expiry Date *</label>
+                                    <input type="date" value={reg.expiryDate} onChange={e => setReg({...reg, expiryDate: e.target.value})} className="w-full px-3 py-2 border rounded-lg" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Cost (UZS)</label>
+                                    <input type="number" step="1" value={reg.cost} onChange={e => setReg({...reg, cost: e.target.value})} className="w-full px-3 py-2 border rounded-lg" placeholder="500000" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Supplier</label>
+                                    <input type="text" value={reg.supplier} onChange={e => setReg({...reg, supplier: e.target.value})} className="w-full px-3 py-2 border rounded-lg bg-blue-50" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Delivery Company</label>
+                                    <input type="text" value={reg.deliveryCompany} onChange={e => setReg({...reg, deliveryCompany: e.target.value})} className="w-full px-3 py-2 border rounded-lg bg-blue-50" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Batch / Lot No.</label>
+                                    <input type="text" value={reg.batchNo} onChange={e => setReg({...reg, batchNo: e.target.value})} className="w-full px-3 py-2 border rounded-lg bg-blue-50" placeholder="e.g. B12" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Registered By *</label>
+                                    <input type="text" value={reg.registeredBy} onChange={e => setReg({...reg, registeredBy: e.target.value})} className="w-full px-3 py-2 border rounded-lg bg-blue-50" /></div>
+                                </div>
+                                <button onClick={checkDuplicate} className="mt-6 w-full bg-green-600 text-white py-3 rounded-lg hover:bg-green-700">Register Compound</button>
+                            </div>
+                        )}
+
+                        {tab === 'sessions' && canTeach && <SessionsTab sessions={sessions} sessionLines={sessionLines} compounds={compounds} isAdmin={isAdmin} canTeach={canTeach} who={who} toast={showSuccessNotification} />}
+                        {tab === 'audit' && canTeach && <AuditTab logs={auditLogs} compounds={compounds} sessions={sessions} sessionLines={sessionLines} />}
+                    </div>
+
+                    {showUsage && selected && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-md w-full">
+                                <h3 className="text-xl font-bold mb-4">Record Usage: {selected.name}</h3>
+                                <p className="text-sm text-gray-600 mb-4">Available: {selected.currentAmount} {selected.unit}</p>
+                                <div className="space-y-4">
+                                    <div><label className="block text-sm font-medium mb-2">Amount Used *</label>
+                                    <div className="flex gap-2">
+                                        <input type="number" value={usage.amount} onChange={e => setUsage({...usage, amount: e.target.value})} className="flex-1 px-3 py-2 border rounded-lg" />
+                                        <span className="px-3 py-2 bg-gray-100 rounded-lg">{selected.unit}</span>
+                                    </div></div>
+                                    <div><label className="block text-sm font-medium mb-2">User Name *</label>
+                                    <input type="text" value={usage.userName} onChange={e => setUsage({...usage, userName: e.target.value})} className="w-full px-3 py-2 border rounded-lg" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Purpose *</label>
+                                    <textarea value={usage.purpose} onChange={e => setUsage({...usage, purpose: e.target.value})} className="w-full px-3 py-2 border rounded-lg" rows="3" /></div>
+                                </div>
+                                <div className="flex gap-3 mt-6">
+                                    <button onClick={() => { setShowUsage(false); setUsage({ amount: '', userName: '', purpose: '' }); }} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                                    <button onClick={recordUsage} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg">Record</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {showEmptyBottle && selected && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-md w-full">
+                                <h3 className="text-xl font-bold mb-4 text-orange-600">🍾 Empty Bottle: {selected.name}</h3>
+                                <div className="bg-orange-50 border border-orange-200 p-4 rounded-lg mb-4">
+                                    <p className="font-medium">This will record the entire remaining amount as used:</p>
+                                    <p className="text-2xl text-orange-600 font-bold mt-2">{selected.currentAmount} {selected.unit}</p>
+                                </div>
+                                <div className="space-y-4">
+                                    <div><label className="block text-sm font-medium mb-2">User Name *</label>
+                                    <input type="text" value={emptyBottleData.userName} onChange={e => setEmptyBottleData({...emptyBottleData, userName: e.target.value})} className="w-full px-3 py-2 border rounded-lg" placeholder="Who emptied the bottle?" /></div>
+                                    <div><label className="block text-sm font-medium mb-2">Purpose *</label>
+                                    <textarea value={emptyBottleData.purpose} onChange={e => setEmptyBottleData({...emptyBottleData, purpose: e.target.value})} className="w-full px-3 py-2 border rounded-lg" rows="3" placeholder="What was it used for?" /></div>
+                                </div>
+                                <div className="flex gap-3 mt-6">
+                                    <button onClick={() => { setShowEmptyBottle(false); setEmptyBottleData({ userName: '', purpose: '' }); }} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                                    <button onClick={recordEmptyBottle} className="flex-1 px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700">Record Empty Bottle</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {showDuplicate && duplicateData && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-lg w-full">
+                                <h3 className="text-xl font-bold mb-4 text-orange-600">⚠️ Duplicate Detected</h3>
+                                <div className="bg-yellow-50 border border-yellow-200 p-4 rounded-lg mb-4">
+                                    <p><strong>{duplicateData.name}</strong> was registered on {duplicateData.registrationDate}</p>
+                                    <p className="text-sm">Current Stock: {duplicateData.currentAmount} {duplicateData.unit}</p>
+                                </div>
+                                <p className="mb-6">Is this a new batch or adding to existing?</p>
+                                <div className="flex gap-3">
+                                    <button onClick={() => { setShowDuplicate(false); setDuplicateData(null); }} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                                    <button onClick={() => registerCompound(false)} className="flex-1 px-4 py-2 bg-orange-600 text-white rounded-lg">Add to Existing</button>
+                                    <button onClick={() => registerCompound(true)} className="flex-1 px-4 py-2 bg-green-600 text-white rounded-lg">New Batch</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {showDeleteConfirm && compoundToDelete && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-md w-full">
+                                <h3 className="text-xl font-bold mb-4 text-red-600">Delete Compound?</h3>
+                                <p className="mb-4">Are you sure you want to delete <strong>{compoundToDelete.name}</strong>?</p>
+                                <p className="text-sm text-gray-600 mb-6">This compound will be archived and included in Excel reports.</p>
+                                <div className="flex gap-3">
+                                    <button onClick={() => { setShowDeleteConfirm(false); setCompoundToDelete(null); }} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                                    <button onClick={deleteCompound} className="flex-1 px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700">Delete</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {editC && <EditCompoundModal c={editC} toast={showSuccessNotification} onClose={() => setEditC(null)} />}
+                    {showRole && <RoleModal current={me} onDone={applyRole} onClose={() => setShowRole(false)} />}
+
+                    {showExport && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-md w-full">
+                                <h3 className="text-xl font-bold mb-4">Export to Excel</h3>
+                                <p className="text-sm text-gray-600 mb-4">3 sheets: Registration, Usage Records, Expired Compounds</p>
+                                <div className="space-y-4">
+                                    <div><label className="block text-sm font-medium mb-2">Period</label>
+                                    <select value={period} onChange={e => setPeriod(e.target.value)} className="w-full px-3 py-2 border rounded-lg">
+                                        <option value="all">All Time</option><option value="yearly">Yearly</option><option value="quarterly">Quarterly</option><option value="monthly">Monthly</option>
+                                    </select></div>
+                                    {period !== 'all' && <div><label className="block text-sm font-medium mb-2">Year</label>
+                                    <input type="number" value={year} onChange={e => setYear(parseInt(e.target.value))} className="w-full px-3 py-2 border rounded-lg" /></div>}
+                                    {period === 'monthly' && <div><label className="block text-sm font-medium mb-2">Month</label>
+                                    <select value={month} onChange={e => setMonth(parseInt(e.target.value))} className="w-full px-3 py-2 border rounded-lg">
+                                        {[1,2,3,4,5,6,7,8,9,10,11,12].map(m => <option key={m} value={m}>{new Date(2024, m-1).toLocaleString('default', {month: 'long'})}</option>)}
+                                    </select></div>}
+                                    {period === 'quarterly' && <div><label className="block text-sm font-medium mb-2">Quarter</label>
+                                    <select value={quarter} onChange={e => setQuarter(parseInt(e.target.value))} className="w-full px-3 py-2 border rounded-lg">
+                                        <option value="1">Q1 (Jan-Mar)</option><option value="2">Q2 (Apr-Jun)</option><option value="3">Q3 (Jul-Sep)</option><option value="4">Q4 (Oct-Dec)</option>
+                                    </select></div>}
+                                </div>
+                                <div className="flex gap-3 mt-6">
+                                    <button onClick={() => setShowExport(false)} className="flex-1 px-4 py-2 border rounded-lg">Cancel</button>
+                                    <button onClick={exportExcel} className="flex-1 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700">Export</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        ReactDOM.render(<App />, document.getElementById('root'));
+    </script>
+</body>
+</html>
