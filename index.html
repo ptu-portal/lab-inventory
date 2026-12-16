@@ -33,6 +33,7 @@
         window.firestore = { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, onSnapshot, query, orderBy, limit, getDoc, setDoc, runTransaction };
         window.firebaseAuth = { createUserWithEmailAndPassword, signInWithEmailAndPassword, onAuthStateChanged, signOut };
     </script>
+<style>.mf{background:#fff}.mf:fullscreen{padding:8px;overflow:auto}.mf:fullscreen iframe{height:calc(100vh - 60px)}</style>
 </head>
 <body>
     <div id="root"></div>
@@ -53,48 +54,85 @@
         const compLabel = c => `${c.name} — Batch ${batchRef(c)} — ${fmt(c.currentAmount)} ${c.unit} left — ${c.location || 'no location'}${isPast(c) ? ' — EXPIRED' : ''}`;
         const sha256 = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('');
 
-        // Fuzzy matching: synonyms (ethanoic = acetic ...), concentrations/filler words stripped, CAS, and aliases a teacher taught us.
+        // Strict chemistry-aware matching: same chemical (synonym/grade/hydrate/concentration differences ignored) = auto-match.
+        // Anything else is only ever a *suggestion*: curated substitutes for that role, or a similar name to check by hand.
         let ALIASES = {};
         const SYN = [[/\bethanoic acid\b/g, 'acetic acid'], [/\bsodium ethanoate\b/g, 'sodium acetate'], [/\bpotassium ethanoate\b/g, 'potassium acetate'], [/\bmethanoic acid\b/g, 'formic acid'], [/\bpotassium methanoate\b/g, 'potassium formate'], [/\bsodium methanoate\b/g, 'sodium formate'],
-            [/\bammonium hydroxide\b|\bammonia solution\b|\bnh4oh\b|\bnh3\b/g, 'ammonia'], [/\bnitric \(?v\)? acid\b/g, 'nitric acid'], [/\bsulfuric\b|\bsulphuric\b/g, 'sulfuric'], [/\bhcl\b/g, 'hydrochloric acid'], [/\bnaoh\b/g, 'sodium hydroxide'], [/\bkoh\b/g, 'potassium hydroxide'], [/\bnacl\b/g, 'sodium chloride'],
-            [/\b(distilled|deionised|deionized|demineralised|di) water\b/g, 'water'], [/\bethyl alcohol\b|\bmethylated spirits?\b/g, 'ethanol'], [/\bpropanone\b/g, 'acetone'], [/\bphenolphthalein indicator\b/g, 'phenolphthalein']];
+            [/\bethyl ethanoate\b/g, 'ethyl acetate'], [/\bethanoic anhydride\b/g, 'acetic anhydride'], [/\bpropan-?2-?ol\b|\bisopropanol\b|\bisopropyl alcohol\b|\bipa\b/g, 'propan2ol'], [/\bphenylammonium chloride\b/g, 'anilinium chloride'], [/\bdextrose\b/g, 'glucose'],
+            [/\bsodium bicarbonate\b|\bsodium hydrogen ?carbonate\b|\bbicarbonate of soda\b|\bbaking soda\b/g, 'sodium hydrogencarbonate'], [/\bpotassium bicarbonate\b|\bpotassium hydrogen ?carbonate\b/g, 'potassium hydrogencarbonate'],
+            [/\bdiethyl ether\b|\bethoxyethane\b/g, 'diethyl ether'], [/\bmtbe\b|\bmethyl tert-?butyl ether\b|\btert-?butyl methyl ether\b/g, 'mtbe'], [/\bdcm\b|\bmethylene chloride\b/g, 'dichloromethane'], [/\bthf\b/g, 'tetrahydrofuran'], [/\bpet\.? ether\b/g, 'petroleum ether'],
+            [/\bammonium hydroxide\b|\bammonia solution\b|\bnh4oh\b|\bnh3\b/g, 'ammonia'], [/\bnitric \(?v\)? acid\b/g, 'nitric acid'], [/\bsulfuric\b|\bsulphuric\b/g, 'sulfuric'], [/\bsulphate\b/g, 'sulfate'], [/\bhcl\b/g, 'hydrochloric acid'], [/\bnaoh\b/g, 'sodium hydroxide'], [/\bkoh\b/g, 'potassium hydroxide'], [/\bnacl\b/g, 'sodium chloride'],
+            [/\b(distilled|deionised|deionized|demineralised|di) water\b/g, 'water'], [/\bethyl alcohol\b|\bethyl alcohol\b|\bmethylated spirits?\b|\bims\b/g, 'ethanol'], [/\bpropanone\b/g, 'acetone'], [/\bphenolphthalein indicator\b/g, 'phenolphthalein'], [/\bpermanganate\b/g, 'permanganate']];
+        const NEUTRAL = /\b(powder|powdered|anhydrous|absolute|glacial|crystals?|crystalline|pellets?|flakes?|granules?|granular|filings|turnings|dust|solid|conc|concentrated|dilute|diluted|technical|puriss|hplc|sticks?|lumps?|\d*h2o|(?:mono|di|tri|tetra|penta|hexa|hepta|octa|nona|deca)?hydrate)\b/g;
         const canon = x => {
-            let t = ' ' + String(x || '').toLowerCase() + ' ';
+            let t = ' ' + String(x || '').toLowerCase().replace(/[‐–—]/g, '-') + ' ';
+            t = t.replace(/\(\s*(i{1,3}|iv|vi{0,2})\s*\)/g, ' $1 ');
             SYN.forEach(([re, to]) => { t = t.replace(re, to); });
             t = t.replace(/\([^)]*\)/g, ' ').replace(/\d+([.,]\d+)?\s*(mol\s*dm\^?-?3|mol\/dm3|mol\/l|mmol|mm|m|n|%|v\/v|w\/v)\b/g, ' ').replace(/\b\d+([.,]\d+)?\b/g, ' ')
                 .replace(/\b(solution|aqueous|aq|standardised|standardized|stock|reagent|analytical|grade|lab|laboratory|pure|ar|acs|of|the)\b/g, ' ').replace(/[^a-z0-9 ]+/g, ' ');
             return t.replace(/\s+/g, ' ').trim();
         };
+        const core = x => canon(x).replace(NEUTRAL, ' ').replace(/\s+/g, ' ').trim();
         const aliasKey = x => canon(x).replace(/ /g, '_');
         const saveAlias = (lineName, c) => { const k = aliasKey(lineName); return k ? window.firestore.setDoc(window.firestore.doc(window.db, 'settings', 'aliases'), { [k]: c.name }, { merge: true }) : null; };
+        const near = (x, y) => { if (x === y) return true; if (x.length < 5 || Math.abs(x.length - y.length) > 1) return false; let i = 0, j = 0, d = 0; while (i < x.length && j < y.length) { if (x[i] === y[j]) { i++; j++; } else { if (++d > 1) return false; if (x.length > y.length) i++; else if (x.length < y.length) j++; else { i++; j++; } } } return d + (x.length - i) + (y.length - j) <= 1; };
+        // 100 same chemical, 85 same words in other order / one-letter typo, 0 otherwise.
         const matchScore = (line, c) => {
-            const a = canon(line.name), b = canon(c.name);
             if ((line.casNumber || '').trim() && c.casNumber === line.casNumber.trim()) return 100;
+            const a = core(line.name), b = core(c.name);
             if (!a || !b) return 0;
             if (a === b) return 100;
-            if (a.length >= 4 && (' ' + b + ' ').includes(' ' + a + ' ')) return 70;
-            if (b.length >= 4 && (' ' + a + ' ').includes(' ' + b + ' ')) return 60;
-            const ta = new Set(a.split(' ')), tb = new Set(b.split(' ')); const inter = [...ta].filter(x => tb.has(x)).length;
-            const j = inter / (ta.size + tb.size - inter); return j >= 0.6 ? 40 * j : 0;
+            const ta = a.split(' ').sort(), tb = b.split(' ').sort();
+            if (ta.length === tb.length && ta.every((w, i) => w === tb[i])) return 95;
+            return ta.length === tb.length && ta.every((w, i) => near(w, tb[i])) ? 85 : 0;
         };
-        const looseScore = (line, c) => {
-            const sc = matchScore(line, c); if (sc) return sc;
-            const ta = canon(line.name).split(' ').filter(w => w.length >= 4), tb = canon(c.name).split(' ');
-            const near = (x, y) => { if (x === y) return true; if (x.length < 5 || Math.abs(x.length - y.length) > 1) return false; let i = 0, j = 0, d = 0; while (i < x.length && j < y.length) { if (x[i] === y[j]) { i++; j++; } else { if (++d > 1) return false; if (x.length > y.length) i++; else if (x.length < y.length) j++; else { i++; j++; } } } return d + (x.length - i) + (y.length - j) <= 1; };
-            return ta.length ? 10 * ta.filter(w => tb.some(v => near(w, v))).length / ta.length : 0;
+        // Substitution knowledge: [role, [[name, how good / what to watch], ...]] — every name can stand in for the others in that role.
+        const SUBS = [
+            ['extraction solvent', [['diethyl ether', ''], ['mtbe', 'safer (no peroxides), same top layer'], ['ethyl acetate', 'more polar, top layer; dry the extract well'], ['dichloromethane', 'BOTTOM layer — separations flip']]],
+            ['non-polar solvent', [['petroleum ether', ''], ['hexane', 'same use; toxic — heptane preferred'], ['heptane', 'same use, higher boiling'], ['cyclohexane', 'same use']]],
+            ['recrystallisation / wash alcohol', [['ethanol', ''], ['propan2ol', 'ok for recrystallising; slower to dry'], ['methanol', 'ok for recrystallising; toxic'], ['acetone', 'rinsing only']]],
+            ['acidifier', [['hydrochloric acid', ''], ['sulfuric acid', 'only to acidify — not if chloride/Ag⁺ tests follow'], ['nitric acid', 'only to acidify — not with reducing agents']]],
+            ['strong base', [['sodium hydroxide', ''], ['potassium hydroxide', 'same strength; molar mass 56 vs 40 — adjust mass']]],
+            ['weak base / neutraliser', [['sodium hydrogencarbonate', ''], ['sodium carbonate', 'stronger base — use about half the moles'], ['potassium hydrogencarbonate', 'same use']]],
+            ['drying agent', [['sodium sulfate', ''], ['magnesium sulfate', 'faster, finer powder — filter well'], ['calcium chloride', 'not for alcohols/amines']]],
+            ['metal reductant', [['iron', ''], ['zinc', 'more vigorous — add slowly'], ['tin', 'classic with HCl; slower, toxic waste']]],
+            ['halide salt', [['sodium chloride', ''], ['potassium chloride', 'same anion; ok unless the test is for Na⁺/K⁺']]],
+            ['iodide salt', [['potassium iodide', ''], ['sodium iodide', 'same anion; ok unless the test is for the cation']]],
+            ['pH indicator (acid-base titration)', [['methyl orange', ''], ['methyl red', 'ends at pH 4–6: ok for strong acid + weak base'], ['bromocresol green', 'ends at pH 4–5.5']]],
+            ['pH indicator (strong base endpoint)', [['phenolphthalein', ''], ['thymolphthalein', 'ends at pH 9–10.5: ok for weak acid + strong base']]],
+            ['copper(II) sulfate', [['copper ii sulfate', ''], ['copper sulfate', 'check whether it is anhydrous (×1.56 for pentahydrate)']]],
+            ['TLC / chromatography alcohol', [['ethanol', ''], ['methanol', 'more polar eluent'], ['propan2ol', 'less polar eluent']]]
+        ];
+        const subList = line => {
+            const k = core(line.name); const out = [];
+            (line.alts || []).forEach(a => out.push({ name: a.name, note: a.note || '', role: 'for this lab' }));
+            SUBS.forEach(([role, items]) => { if (items.some(i => i[0] === k)) items.forEach(i => { if (i[0] !== k) out.push({ name: i[0], note: i[1], role }); }); });
+            return out;
         };
-        // Top 3 distinct shelf names for a manual line, best batch (in stock, oldest expiry) of each.
+        const subNote = (line, c) => { const k = core(c.name); const s = subList(line).find(x => core(x.name) === k); return s || null; };
+        const pickBest = cs => cs.sort((x, y) => ((y.currentAmount > 0) - (x.currentAmount > 0)) || (isPast(x) - isPast(y)) || (new Date(x.expiryDate) - new Date(y.expiryDate)))[0];
+        // Suggestions for an unmatched line: curated substitutes (in stock), then similar names (same first word) to check by hand.
         const suggest = (line, compounds) => {
-            const seen = new Set();
-            return compounds.map(c => [c, looseScore(line, c)]).filter(x => x[1] > 0)
-                .sort((x, y) => (y[1] - x[1]) || ((y[0].currentAmount > 0) - (x[0].currentAmount > 0)) || (isPast(x[0]) - isPast(y[0])) || (new Date(x[0].expiryDate) - new Date(y[0].expiryDate)))
-                .map(x => x[0]).filter(c => { const k = norm(c.name); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 3);
+            const out = [], seen = new Set(); const add = (c, kind, note, role) => { const k = norm(c.name); if (!c || seen.has(k)) return; seen.add(k); out.push({ c, kind, note, role }); };
+            compounds.filter(c => matchScore(line, c) > 0).sort((x, y) => matchScore(line, y) - matchScore(line, x)).forEach(c => add(pickBest([c, ...compounds.filter(z => norm(z.name) === norm(c.name))]), 'same', '', ''));
+            subList(line).forEach(s => { const k = core(s.name); const pool = compounds.filter(c => core(c.name) === k && c.currentAmount > 0); if (pool.length) add(pickBest(pool), 'sub', s.note, s.role); });
+            const w = core(line.name).split(' ')[0];
+            if (w.length >= 4 && !out.some(x => x.kind !== 'similar')) compounds.filter(c => core(c.name).split(' ').some(t => near(t, w)) && c.currentAmount > 0).slice(0, 12).forEach(c => add(c, 'similar', 'similar name — check it is the right chemical', ''));
+            return out.slice(0, 4);
         };
         const findMatch = (line, compounds) => {
             const al = ALIASES[aliasKey(line.name)];
             const pool = al ? compounds.filter(c => norm(c.name) === norm(al)) : [];
             const cand = (pool.length ? pool.map(c => [c, 200]) : compounds.map(c => [c, matchScore(line, c)]).filter(x => x[1] > 0));
             return cand.sort((x, y) => (y[1] - x[1]) || ((y[0].currentAmount > 0) - (x[0].currentAmount > 0)) || (isPast(x[0]) - isPast(y[0])) || (new Date(x[0].expiryDate) - new Date(y[0].expiryDate)))[0]?.[0] || null;
+        };
+        // Liquid ↔ solid on the shelf: % w/v → grams, else density (g/mL). Result is an estimate and is flagged as such.
+        const DENS = { 'hydrochloric acid': 1.1, 'diethyl ether': 0.713, 'ethanol': 0.789, 'methanol': 0.792, 'acetone': 0.79, 'sulfuric acid': 1.84, 'nitric acid': 1.4, 'acetic acid': 1.05, 'ethyl acetate': 0.902, 'dichloromethane': 1.33, 'petroleum ether': 0.65, 'hexane': 0.66, 'propan2ol': 0.786, 'ammonia': 0.9, 'toluene': 0.87 };
+        const crossConvert = (amt, from, c, name) => {
+            const x = UNITS[from], y = UNITS[c.unit]; if (!x || !y || x.d === y.d || x.d === 'count' || y.d === 'count') return null;
+            const pct = /(\d+(?:\.\d+)?)\s*%/.exec(String(name))?.[1], dens = DENS[core(name)] || 1;
+            if (x.d === 'vol') { const mL = amt * x.f * 1000; return rnd((pct ? mL * parseFloat(pct) / 100 : mL * dens) / y.f); }
+            return rnd(amt * x.f / dens / 1000 / y.f);
         };
         const stockStatus = (c, need) => {
             if (need > c.currentAmount + 1e-9) return 'insufficient';
@@ -105,21 +143,22 @@
         const analyze = (lines, groups, compounds, ov = {}) => {
             const rows = lines.map(l => {
                 const o = ov[l.id] || {};
-                const free = /^(distilled |deionised |deionized |demineralised |tap |di )?water$|^ice$/.test(canon(l.name));
+                const free = /^(distilled |deionised |deionized |demineralised |tap |di )?water$|^ice$|^brine$|^saturated (sodium chloride|nacl)$/.test(canon(l.name));
                 const planned = rnd(l.amountPerGroup * groups);
                 const actual = o.actual !== undefined ? parseFloat(o.actual) : planned;
                 const id = o.compoundId !== undefined ? o.compoundId : l.compoundId;
                 const c = free ? null : (compounds.find(x => x.id === id) || findMatch(l, compounds));
                 const invalid = !Number.isFinite(actual) || actual < 0;
                 const unit = o.unit || l.unit;
-                const need = c && !invalid ? convert(actual, unit, c.unit) : null;
-                return { l, c, planned, actual, need, invalid, unit, free };
+                let need = c && !invalid ? convert(actual, unit, c.unit) : null, est = false;
+                if (c && !invalid && need === null) { need = crossConvert(actual, unit, c, l.name); est = need !== null; }
+                return { l, c, planned, actual, need, invalid, unit, free, est };
             });
             const tot = {};
             rows.forEach(r => { if (r.c && r.need !== null) tot[r.c.id] = (tot[r.c.id] || 0) + r.need; });
             rows.forEach(r => {
                 r.status = r.invalid ? 'invalid' : r.free ? 'ok' : !r.c ? 'unmatched' : r.need === null ? 'unit' : stockStatus(r.c, tot[r.c.id]);
-                r.substituted = !!r.c && !(ALIASES[aliasKey(r.l.name)] && norm(ALIASES[aliasKey(r.l.name)]) === norm(r.c.name)) && matchScore(r.l, r.c) < 60;
+                r.substituted = !!r.c && !(ALIASES[aliasKey(r.l.name)] && norm(ALIASES[aliasKey(r.l.name)]) === norm(r.c.name)) && matchScore(r.l, r.c) < 85;
                 r.changed = !r.invalid && (r.unit !== r.l.unit || Math.abs(r.actual - r.planned) > 1e-9);
             });
             return rows;
@@ -351,6 +390,11 @@
             );
         };
 
+        const effReason = (r, o0 = {}, session, groups) => {
+            const reason = o0.reason || (r.actual === 0 && r.planned > 0 ? 'Protocol Adjustment' : r.substituted ? 'Reagent Substitution' : r.changed ? 'Protocol Adjustment' : '');
+            const auto = r.actual === 0 && r.planned > 0 ? 'Left out (not available / not needed)' : r.substituted ? `Used "${r.c.name}" instead of "${r.l.name}"` : reason === 'Group Size Change' ? `Groups run ${groups} (planned ${session.groups})` : r.changed ? 'Quantity/unit adjusted' : '';
+            return { reason, auto, note: ((o0.note || '').trim() || auto) + (r.est ? ' (≈ unit converted by density/%)' : '') };
+        };
         const commitSession = async (session, rows, ov, groups, who) => {
             const F = window.firestore, db = window.db, now = new Date().toISOString();
         await F.runTransaction(db, async tx => {
@@ -376,11 +420,11 @@
             ids.forEach(id => tx.update(F.doc(db, 'compounds', id), { currentAmount: live[id].currentAmount, usageHistory: live[id].usageHistory }));
             const log = extra => tx.set(F.doc(F.collection(db, 'usage_audit_logs')), { ts: now, teacher: who, sessionId: session.id, sessionTitle: session.title, course: session.course, ...extra });
             rows.forEach(r => {
-                const o = ov[r.l.id];
-                const base = { manualName: r.l.name, compoundId: r.c ? r.c.id : '', compoundName: r.c ? r.c.name : '', batch: r.c ? batchRef(r.c) : '', unit: r.unit, planned: r.planned, plannedUnit: r.l.unit, actual: r.actual, delta: r.unit === r.l.unit ? rnd(r.actual - r.planned) : null, reason: o.reason, note: o.note.trim() };
-                tx.update(F.doc(db, 'session_reagents', r.l.id), { finalCompoundId: r.c ? r.c.id : '', finalCompoundName: r.c ? r.c.name : '', finalBatch: r.c ? batchRef(r.c) : '', plannedAmount: r.planned, actualAmount: r.actual, actualUnit: r.unit, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '', reason: o.reason, note: o.note.trim() });
+                const o = effReason(r, ov[r.l.id], session, groups);
+                const base = { manualName: r.l.name, compoundId: r.c ? r.c.id : '', compoundName: r.c ? r.c.name : '', batch: r.c ? batchRef(r.c) : '', unit: r.unit, planned: r.planned, plannedUnit: r.l.unit, actual: r.actual, delta: r.unit === r.l.unit ? rnd(r.actual - r.planned) : null, reason: o.reason, note: o.note };
+                tx.update(F.doc(db, 'session_reagents', r.l.id), { finalCompoundId: r.c ? r.c.id : '', finalCompoundName: r.c ? r.c.name : '', finalBatch: r.c ? batchRef(r.c) : '', plannedAmount: r.planned, actualAmount: r.actual, actualUnit: r.unit, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '', reason: o.reason, note: o.note });
                 log({ type: 'deduction', ...base, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '' });
-                if (r.substituted) log({ type: 'substitution', ...base, note: `Manual "${r.l.name}" → inventory "${r.c.name}" (batch ${batchRef(r.c)}). ${o.note.trim()}` });
+                if (r.substituted) log({ type: 'substitution', ...base, note: `Manual "${r.l.name}" → inventory "${r.c.name}" (batch ${batchRef(r.c)}). ${o.note}` });
                 if (r.changed) log({ type: 'quantity_correction', ...base });
             });
             tx.update(sRef, { status: 'finalized', finalizedBy: who, finalizedAt: now, actualGroups: parseFloat(groups) || session.groups });
@@ -404,11 +448,9 @@
             const problem = r => {
                 const o = ov[r.l.id];
                 if (r.invalid) return 'Enter a valid quantity (0 or more)';
-                if (r.actual > 0 && !r.c && !r.free) return 'Map to an inventory item';
-                if (r.actual > 0 && r.need === null) return 'Unit mismatch with inventory item';
-                if (r.actual > 0 && r.status === 'insufficient') return 'Insufficient stock';
-                if ((r.substituted || r.changed) && !o.reason) return 'Pick a reason tag';
-                if ((r.substituted || r.changed) && o.note.trim().length < 3) return 'Add an audit note';
+                if (r.actual > 0 && !r.c && !r.free) return 'Not on the shelf: pick a substitute, or press “Leave empty”';
+                if (r.actual > 0 && r.need === null) return 'Cannot compare units: pick the shelf unit, or press “Leave empty”';
+                if (r.actual > 0 && r.status === 'insufficient') return 'Not enough stock: pick another batch/chemical, or press “Leave empty”';
                 return '';
             };
             const problems = rows.map(problem);
@@ -426,11 +468,12 @@
                 <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-2 z-50">
                     <div className="bg-white rounded-lg p-6 w-full max-w-6xl max-h-[95vh] overflow-auto">
                         <h3 className="text-xl font-bold">Teacher Reconciliation Checklist</h3>
-                        <p className="text-sm text-gray-600 mb-4">{session.course} — {session.title} — planned for {session.groups} group(s). Verify each reagent against the shelf, correct the quantity actually used, and give a reason for every change.</p>
+                        <p className="text-sm text-gray-600 mb-4">{session.course} — {session.title} — planned for {session.groups} group(s). Check each reagent. Use a 🔄 substitute or “Leave empty” if something is missing — reasons are filled in automatically (you can edit them).</p>
                         <div className="flex items-center gap-3 mb-4 bg-blue-50 p-3 rounded">
                             <label className="text-sm font-medium">Groups actually run:</label>
                             <input type="number" min="0" value={groups} onChange={e => applyGroups(e.target.value)} className="w-24 px-2 py-1 border rounded" />
-                            <span className="text-xs text-gray-600">Changing this rescales every “actual” below (you can still edit each one).</span>
+                            <span className="text-xs text-gray-600 flex-1">Changing this rescales every “actual” below.</span>
+                            {nBad > 0 && <button onClick={() => rows.forEach((r, i) => { if (problems[i] && !r.invalid) upd(r.l.id, { actual: '0' }); })} className="px-3 py-1 bg-gray-700 text-white rounded text-sm">Leave all problem items empty</button>}
                         </div>
                         <div className="overflow-x-auto">
                             <table className="w-full text-sm">
@@ -442,21 +485,24 @@
                                             <tr key={r.l.id} className={`border-b align-top ${r.status === 'unmatched' ? 'bg-amber-50' : (r.status === 'insufficient' || r.status === 'unit' || r.status === 'invalid') ? 'bg-red-50' : ''}`}>
                                                 <td className="p-2"><div className="font-medium">{r.l.name}</div><div className="text-xs text-gray-500">{fmt(r.l.amountPerGroup)} {r.l.unit}/group{r.l.casNumber ? ` • CAS ${r.l.casNumber}` : ''}</div></td>
                                                 <td className="p-2">
-                                                    <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => { upd(r.l.id, { compoundId: id }); const c = compounds.find(x => x.id === id); if (c) saveAlias(r.l.name, c); }} placeholder="Search inventory to map / substitute..." />
+                                                    <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => { upd(r.l.id, { compoundId: id }); const c = compounds.find(x => x.id === id); if (c && !subNote(r.l, c)) saveAlias(r.l.name, c); }} placeholder="Search inventory to map / substitute..." />
                                                     <div className="mt-1 flex items-center gap-2 flex-wrap"><Badge s={r.status} />
                                                         {r.c && <span className="text-xs text-gray-600">{fmt(r.c.currentAmount)} {r.c.unit} on record{r.need !== null && r.need > 0 && r.c.unit !== r.l.unit ? ` • deducts ${fmt(r.need)} ${r.c.unit}` : ''}</span>}
+                                                        {r.est && r.need !== null && <span className="text-xs text-gray-600">≈ {fmt(r.need)} {r.c.unit} (estimated)</span>}
                                                         {r.substituted && <span className="text-xs text-amber-700 font-medium">substitution</span>}</div>
+                                                    {(!r.c || r.status === 'insufficient' || r.status === 'unit') && <div className="mt-1 flex flex-wrap gap-1">{suggest(r.l, compounds).filter(x => !r.c || x.c.id !== r.c.id).map(x => <button key={x.c.id} title={x.note} onClick={() => upd(r.l.id, { compoundId: x.c.id })} className={`px-2 py-1 border rounded-full text-xs ${x.kind === 'sub' ? 'bg-purple-50 border-purple-200 text-purple-800' : 'bg-blue-50 border-blue-200 text-blue-800'}`}>{x.kind === 'sub' ? '🔄 ' : x.kind === 'similar' ? '≈ ' : ''}{x.c.name}{x.kind === 'sub' && x.note ? ` — ${x.note}` : ''}</button>)}</div>}
                                                 </td>
                                                 <td className="p-2 whitespace-nowrap">
                                                     <div className="text-xs text-gray-500">planned {fmt(r.planned)} {r.l.unit}</div>
                                                     <div className="flex items-center gap-1"><input type="number" min="0" step="any" value={o.actual} onChange={e => upd(r.l.id, { actual: e.target.value })} className="w-24 px-2 py-1 border rounded" /><select value={o.unit || r.l.unit} onChange={e => upd(r.l.id, { unit: e.target.value })} className="px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div>
+                                                    {!r.free && (o.actual === '0' ? <button onClick={() => upd(r.l.id, { actual: String(r.planned) })} className="text-xs text-blue-600 underline">↩ use it after all</button> : <button onClick={() => upd(r.l.id, { actual: '0' })} className="text-xs text-gray-600 underline">✕ Leave empty (don’t use)</button>)}
                                                     {r.changed && r.unit === r.l.unit && <div className="text-xs text-orange-700">Δ {r.actual - r.planned > 0 ? '+' : ''}{fmt(r.actual - r.planned)} {r.l.unit}</div>}
                                                 </td>
                                                 <td className="p-2">
                                                     {need ? <div className="space-y-1">
-                                                        <select value={o.reason} onChange={e => upd(r.l.id, { reason: e.target.value })} className="w-full px-2 py-1 border rounded"><option value="">Reason tag…</option>{REASONS.map(x => <option key={x}>{x}</option>)}</select>
-                                                        <input value={o.note} onChange={e => upd(r.l.id, { note: e.target.value })} placeholder="Audit note (required)" className="w-full px-2 py-1 border rounded" />
-                                                    </div> : <span className="text-xs text-gray-400">No change — no reason needed</span>}
+                                                        <select value={o.reason} onChange={e => upd(r.l.id, { reason: e.target.value })} className="w-full px-2 py-1 border rounded"><option value="">{`Auto: ${effReason(r, o, session, groups).reason}`}</option>{REASONS.map(x => <option key={x}>{x}</option>)}</select>
+                                                        <input value={o.note} onChange={e => upd(r.l.id, { note: e.target.value })} placeholder={effReason(r, o, session, groups).auto || 'Note (optional)'} className="w-full px-2 py-1 border rounded" />
+                                                    </div> : <span className="text-xs text-gray-400">No change</span>}
                                                     {problems[i] && <div className="text-xs text-red-600 mt-1">⚠ {problems[i]}</div>}
                                                 </td>
                                             </tr>
@@ -477,7 +523,39 @@
         };
 
         // ===================== Session detail: manual + reagents, one-click run =====================
+        let TT_P; const loadTT = () => (TT_P = TT_P || fetch('manuals/timetable.json').then(r => r.json()).catch(() => []));
+        const slotLabel = t => `Wk ${t.week} · ${t.day} ${new Date(t.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} · ${t.start}–${t.end} · ${t.short} / ${t.group} · ${t.room}`;
+        const TimetablePanel = ({ session, canTeach }) => {
+            const [all, setAll] = useState([]); const [every, setEvery] = useState(false); const [ch, setCh] = useState(false);
+            useEffect(() => { loadTT().then(setAll); }, []);
+            const t = session.tt;
+            const list = all.filter(x => every || x.room === 'Chem Lab A' || /chem/i.test(x.subject));
+            const same = t ? all.filter(x => x.subject === t.subject && x.group === t.group && x.short === t.short) : [];
+            const choose = i => { const x = list[i]; if (x) window.firestore.updateDoc(window.firestore.doc(window.db, 'lab_sessions', session.id), { tt: x, date: x.date }).then(() => setCh(false)); };
+            return (
+                <div className="bg-white p-4 rounded-lg shadow mb-4 text-sm">
+                    <div className="flex items-center gap-3 flex-wrap"><h3 className="font-bold">📅 Timetable</h3>
+                        {t && canTeach && !ch && <button onClick={() => setCh(true)} className="text-blue-600 underline">Change slot</button>}
+                        {t && canTeach && <button onClick={() => window.firestore.updateDoc(window.firestore.doc(window.db, 'lab_sessions', session.id), { tt: null }).catch(() => {})} className="text-gray-500 underline">Clear</button>}</div>
+                    {t && !ch && <div className="grid sm:grid-cols-3 gap-x-6 gap-y-1 mt-2">
+                        <div><span className="text-gray-500">Programme</span><br /><strong>{t.programme}</strong> ({t.short})</div>
+                        <div><span className="text-gray-500">Group</span><br /><strong>{t.group}</strong></div>
+                        <div><span className="text-gray-500">Week</span><br /><strong>Week {t.week}</strong> — {t.day} {new Date(t.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}</div>
+                        <div><span className="text-gray-500">Time</span><br /><strong>{t.start}–{t.end}</strong> · {t.room}</div>
+                        <div><span className="text-gray-500">Course</span><br /><strong>{t.subject}</strong></div>
+                        <div><span className="text-gray-500">Teacher(s)</span><br /><strong>{t.teachers.join(', ')}</strong></div>
+                        {same.length > 1 && <div className="sm:col-span-3 text-gray-600">All lab slots of this course &amp; group: {same.map(x => `Wk ${x.week} (${x.day} ${new Date(x.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })})`).join(' • ')}</div>}
+                    </div>}
+                    {(!t || ch) && (canTeach ? <div className="mt-2 flex flex-wrap gap-2 items-center">
+                        <select defaultValue="" onChange={e => choose(+e.target.value)} className="px-2 py-1 border rounded max-w-full"><option value="" disabled>Pick the timetable slot for this lab…</option>{list.map((x, i) => <option key={i} value={i}>{slotLabel(x)} — {x.subject}</option>)}</select>
+                        <label className="text-xs text-gray-600"><input type="checkbox" checked={every} onChange={e => setEvery(e.target.checked)} /> all lab rooms</label>
+                        {ch && <button onClick={() => setCh(false)} className="text-gray-500 underline">Cancel</button>}</div> : <p className="text-gray-500 mt-1">No slot chosen yet.</p>)}
+                </div>
+            );
+        };
         const SessionDetail = ({ session, lines, compounds, isAdmin, canTeach, who, onBack, onEdit, toast }) => {
+            const manRef = React.useRef(), frameRef = React.useRef();
+            const printManual = () => { try { frameRef.current.contentWindow.focus(); frameRef.current.contentWindow.print(); } catch (e) { window.open(url, '_blank'); } };
             const [showRec, setShowRec] = useState(false);
             const [editing, setEditing] = useState(false);
             const [confirmRun, setConfirmRun] = useState(false);
@@ -493,7 +571,7 @@
             const F = window.firestore;
             const lineDoc = id => F.doc(window.db, 'session_reagents', id);
             const run = async fn => { try { setErr(''); await fn(); } catch (e) { setErr(e.message); } };
-            const pick = (l, id) => run(async () => { await F.updateDoc(lineDoc(l.id), { compoundId: id }); const c = compounds.find(x => x.id === id); if (c) await saveAlias(l.name, c); });
+            const pick = (l, id) => run(async () => { await F.updateDoc(lineDoc(l.id), { compoundId: id }); const c = compounds.find(x => x.id === id); if (c && !subNote(l, c)) await saveAlias(l.name, c); });
             const addLine = () => run(async () => {
                 const amt = parseFloat(nl.amountPerGroup);
                 if (!nl.name.trim() || !(amt > 0)) throw new Error('Type the reagent name and the amount per group.');
@@ -503,7 +581,7 @@
             const sugg = {}; rows.forEach(r => { if (!r.c) sugg[r.l.id] = suggest(r.l, compounds); });
             const acceptAll = () => run(async () => {
                 let n = 0;
-                for (const r of rows) { const c = (sugg[r.l.id] || [])[0]; if (c) { await F.updateDoc(lineDoc(r.l.id), { compoundId: c.id }); await saveAlias(r.l.name, c); n++; } }
+                for (const r of rows) { const c = (sugg[r.l.id] || []).find(x => x.kind === 'same')?.c; if (c) { await F.updateDoc(lineDoc(r.l.id), { compoundId: c.id }); await saveAlias(r.l.name, c); n++; } }
                 toast(`${n} reagent(s) matched.`);
             });
             const importManual = () => run(async () => {
@@ -559,7 +637,7 @@
                         <div>
                             <p className="text-sm text-gray-500">{session.course}</p>
                             <h2 className="text-2xl font-bold">{session.title}</h2>
-                            <p className="text-sm text-gray-600">{session.date} • {session.groups} group(s){session.students ? ` • ${session.students} students` : ''}</p>
+                            <p className="text-sm text-gray-600">{session.date}{session.tt ? ` • ${session.tt.short} / ${session.tt.group} • Wk ${session.tt.week} ${session.tt.start}` : ''} • {session.groups} group(s){session.students ? ` • ${session.students} students` : ''}</p>
                             {done && <p className="text-sm text-green-700 mt-1">✅ Done by {session.finalizedBy} on {new Date(session.finalizedAt).toLocaleString()}</p>}
                         </div>
                         <div className="flex flex-wrap gap-2 items-start">
@@ -568,7 +646,7 @@
                             {canTeach && (!done || isAdmin) && <button onClick={() => setEditing(!editing)} className={`px-4 py-2 border rounded-lg ${editing ? 'bg-blue-50 border-blue-400' : ''}`}>✏️ {editing ? 'Close edit' : 'Edit'}</button>}
                         </div>
                     </div>
-                    {!done && canTeach && bad.length > 0 && lines.length > 0 && <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded flex flex-wrap items-center gap-3"><span>{bad.length} reagent(s) need a shelf item. Tap a suggestion below (remembered next time).</span>{Object.values(sugg).some(a => a.length) && <button onClick={acceptAll} className="px-3 py-1 bg-amber-600 text-white rounded">✨ Accept all best matches</button>}</div>}
+                    {!done && canTeach && bad.length > 0 && lines.length > 0 && <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded flex flex-wrap items-center gap-3"><span>{bad.length} reagent(s) need a shelf item. Tap a suggestion below (remembered next time).</span>{Object.values(sugg).some(a => a.some(x => x.kind === 'same')) && <button onClick={acceptAll} className="px-3 py-1 bg-amber-600 text-white rounded">✨ Accept all best matches</button>}</div>}
                     {confirmRun && (
                         <div className="mb-4 bg-green-50 border border-green-300 p-4 rounded-lg">
                             <p className="font-medium mb-2">Take this from stock?</p>
@@ -588,12 +666,16 @@
                         </div>
                     )}
                     {err && <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
+                    <TimetablePanel session={session} canTeach={canTeach} />
                     <div className="grid lg:grid-cols-2 gap-4 items-start">
                         <div className="bg-white p-5 rounded-lg shadow max-h-[80vh] overflow-auto">
                             <h3 className="text-lg font-bold mb-2">📖 Manual</h3>
                             {session.manualText && <div className="text-sm text-gray-800" dangerouslySetInnerHTML={{ __html: renderMd(session.manualText) }} />}
-                            {url && <div className="mt-3"><a href={url} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline text-sm">Open manual in new tab ↗</a>
-                                <iframe src={embedUrl(url)} title="Lab manual" referrerPolicy="no-referrer" className="w-full h-[78vh] border rounded mt-2" /></div>}
+                            {url && <div ref={manRef} className="mf mt-3"><div className="flex flex-wrap gap-2 items-center text-sm">
+                                <button onClick={() => (document.fullscreenElement ? document.exitFullscreen() : manRef.current.requestFullscreen())} className="px-3 py-1 border rounded hover:bg-gray-50">⛶ Full screen</button>
+                                <button onClick={printManual} className="px-3 py-1 border rounded hover:bg-gray-50">🖨 Print</button>
+                                <a href={url} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">Open in new tab ↗</a></div>
+                                <iframe ref={frameRef} src={embedUrl(url)} title="Lab manual" referrerPolicy="no-referrer" className="w-full h-[78vh] border rounded mt-2" /></div>}
                             {!session.manualText && !url && <p className="text-gray-500 text-sm">No manual yet. Press Edit → “Lab info”.</p>}
                         </div>
                         <div className="bg-white p-5 rounded-lg shadow overflow-x-auto">
@@ -611,7 +693,7 @@
                                                         : `${fmt(r.planned)} ${r.l.unit}`}</td>
                                                 <td className="p-1">{done ? <span>{r.l.finalCompoundName || '— skipped'}<div className="text-xs text-gray-500">{r.l.finalBatch}</div></span>
                                                     : r.free ? <span className="text-gray-500">Not tracked (water)</span>
-                                                    : !r.c && canTeach ? <div><div className="flex flex-wrap gap-1 mb-1">{(sugg[r.l.id] || []).map(c => <button key={c.id} onClick={() => pick(r.l, c.id)} className="px-2 py-1 bg-blue-50 border border-blue-200 text-blue-800 rounded-full text-xs hover:bg-blue-100">{c.name}</button>)}</div><Combo options={opts} value="" onChange={id => pick(r.l, id)} placeholder="Search shelf…" /><div className="mt-1"><Badge s={r.status} /></div></div>
+                                                    : !r.c && canTeach ? <div><div className="flex flex-wrap gap-1 mb-1">{(sugg[r.l.id] || []).map(x => <button key={x.c.id} title={x.note} onClick={() => pick(r.l, x.c.id)} className={`px-2 py-1 border rounded-full text-xs ${x.kind === 'same' ? 'bg-blue-50 border-blue-200 text-blue-800 hover:bg-blue-100' : x.kind === 'sub' ? 'bg-purple-50 border-purple-200 text-purple-800 hover:bg-purple-100' : 'bg-gray-50 border-gray-300 text-gray-700 hover:bg-gray-100'}`}>{x.kind === 'sub' ? '🔄 ' : x.kind === 'similar' ? '≈ ' : ''}{x.c.name}{x.note && x.kind === 'sub' ? ` — ${x.note}` : ''}</button>)}</div><Combo options={opts} value="" onChange={id => pick(r.l, id)} placeholder="Search shelf…" /><div className="mt-1"><Badge s={r.status} /></div></div>
                                                         : <div>{r.c ? r.c.name : '—'}
                                                             {r.c && canTeach && (() => { const bs = compounds.filter(x => norm(x.name) === norm(r.c.name)).sort((a, b) => (new Date(a.expiryDate) - new Date(b.expiryDate))); return bs.length > 1 ? <select value={r.c.id} onChange={e => run(() => F.updateDoc(lineDoc(r.l.id), { compoundId: e.target.value }))} className="block mt-1 px-1 py-1 border rounded text-xs max-w-[16rem]">{bs.map(x => <option key={x.id} value={x.id}>{`${batchRef(x)} · ${fmt(x.currentAmount)} ${x.unit} · exp ${x.expiryDate}`}</option>)}</select> : <div className="text-xs text-gray-500">{`${batchRef(r.c)} · ${fmt(r.c.currentAmount)} ${r.c.unit} left`}</div>; })()}
                                                             {editing && canTeach && <div className="mt-1"><Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => pick(r.l, id)} placeholder="Change item…" /></div>}
@@ -658,10 +740,19 @@
                 const F = window.firestore; let n = 0, skip = 0;
                 for (const x of (Array.isArray(arr) ? arr : [arr])) {
                     if (!x.course || !x.title || !(x.groups >= 1)) continue;
-                    if (sessions.some(s => s.course === x.course && s.title === x.title)) { skip++; continue; }
+                    const ex = sessions.find(s => s.course === x.course && s.title === x.title);
+                    if (ex) {
+                        if (ex.status === 'planned' && !sessionLines.some(l => l.sessionId === ex.id && l.compoundId)) { // refresh untouched labs so curated substitutes arrive
+                            await F.updateDoc(F.doc(window.db, 'lab_sessions', ex.id), { manualUrl: x.manualUrl || ex.manualUrl || '' });
+                            for (const l of sessionLines.filter(l => l.sessionId === ex.id)) await F.deleteDoc(F.doc(window.db, 'session_reagents', l.id));
+                            let o2 = Date.now(); for (const l of (x.reagents || [])) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: ex.id, name: l.name, casNumber: l.casNumber || '', amountPerGroup: l.amountPerGroup, unit: l.unit, alts: l.alts || [], compoundId: '', order: o2++ });
+                            n++;
+                        } else skip++;
+                        continue;
+                    }
                     const ref = await F.addDoc(F.collection(window.db, 'lab_sessions'), { course: x.course, title: x.title, date: x.date || today(), groups: x.groups, students: x.students || 0, manualText: x.manualText || '', manualUrl: x.manualUrl || '', status: 'planned', createdBy: who, createdAt: new Date().toISOString() });
                     let o = Date.now();
-                    for (const l of (x.reagents || [])) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: ref.id, name: l.name, casNumber: l.casNumber || '', amountPerGroup: l.amountPerGroup, unit: l.unit, compoundId: '', order: o++ });
+                    for (const l of (x.reagents || [])) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: ref.id, name: l.name, casNumber: l.casNumber || '', amountPerGroup: l.amountPerGroup, unit: l.unit, alts: l.alts || [], compoundId: '', order: o++ });
                     n++;
                 }
                 toast(`${n} lab(s) loaded${skip ? `, ${skip} already there` : ''}.`);
@@ -695,7 +786,7 @@
                                             <div key={s.id} onClick={() => setSelId(s.id)} className="bg-white p-5 rounded-lg shadow cursor-pointer hover:shadow-lg">
                                                 <div className="flex justify-between"><div><p className="text-sm text-gray-500">{s.course}</p><h3 className="text-lg font-bold">{s.title}</h3></div>
                                                     <span className={`h-fit px-3 py-1 rounded-full text-xs ${s.status === 'finalized' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'}`}>{s.status === 'finalized' ? '🔒 Finalized' : 'Planned'}</span></div>
-                                                <p className="text-sm text-gray-600 mt-2">{s.date} • {s.groups} group(s) • {ls.length} reagent line(s)</p>
+                                                <p className="text-sm text-gray-600 mt-2">{s.date}{s.tt ? ` • ${s.tt.short} / ${s.tt.group} • Wk ${s.tt.week}` : ''} • {s.groups} group(s) • {ls.length} reagent line(s)</p>
                                                 {s.status !== 'finalized' && ls.length > 0 && <div className="mt-2 flex gap-2 flex-wrap text-xs">
                                                     {cnt('unmatched') > 0 && <span className="text-amber-700">{cnt('unmatched')} unmatched</span>}
                                                     {cnt('insufficient') > 0 && <span className="text-red-700">{cnt('insufficient')} insufficient</span>}

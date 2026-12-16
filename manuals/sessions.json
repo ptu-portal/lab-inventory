@@ -237,7 +237,13 @@
    {
     "name": "Sodium iodide",
     "amountPerGroup": 1.2,
-    "unit": "g"
+    "unit": "g",
+    "alts": [
+     {
+      "name": "potassium iodide",
+      "note": "same iodide source"
+     }
+    ]
    },
    {
     "name": "Ethanol",
@@ -262,7 +268,13 @@
    {
     "name": "Propan-2-ol",
     "amountPerGroup": 20,
-    "unit": "mL"
+    "unit": "mL",
+    "alts": [
+     {
+      "name": "ethanol",
+      "note": "ok for recrystallising"
+     }
+    ]
    }
   ]
  },
@@ -305,7 +317,13 @@
    {
     "name": "Sodium ethanoate",
     "amountPerGroup": 6,
-    "unit": "g"
+    "unit": "g",
+    "alts": [
+     {
+      "name": "potassium ethanoate",
+      "note": "same buffer base"
+     }
+    ]
    },
    {
     "name": "Phenylammonium chloride",
@@ -334,7 +352,13 @@
    {
     "name": "Ethanol",
     "amountPerGroup": 20,
-    "unit": "mL"
+    "unit": "mL",
+    "alts": [
+     {
+      "name": "methanol",
+      "note": "NaBH4 works in MeOH too (faster)"
+     }
+    ]
    },
    {
     "name": "Sodium borohydride",
@@ -344,7 +368,17 @@
    {
     "name": "Ethyl ethanoate",
     "amountPerGroup": 60,
-    "unit": "mL"
+    "unit": "mL",
+    "alts": [
+     {
+      "name": "diethyl ether",
+      "note": "extraction; top layer"
+     },
+     {
+      "name": "MTBE",
+      "note": "extraction; top layer"
+     }
+    ]
    },
    {
     "name": "Brine",
@@ -373,12 +407,28 @@
    {
     "name": "Iron powder",
     "amountPerGroup": 2.65,
-    "unit": "g"
+    "unit": "g",
+    "alts": [
+     {
+      "name": "zinc powder",
+      "note": "Zn/NH4Cl also reduces nitroarenes; more vigorous — add in portions"
+     },
+     {
+      "name": "tin",
+      "note": "Sn/HCl classic route; adds acid, toxic waste"
+     }
+    ]
    },
    {
     "name": "Ethanol",
     "amountPerGroup": 25,
-    "unit": "mL"
+    "unit": "mL",
+    "alts": [
+     {
+      "name": "propan-2-ol",
+      "note": "solvent only; fine for this reduction"
+     }
+    ]
    },
    {
     "name": "Hydrochloric acid 6 M",
@@ -388,12 +438,28 @@
    {
     "name": "Sodium bicarbonate 5%",
     "amountPerGroup": 3,
-    "unit": "mL"
+    "unit": "mL",
+    "alts": [
+     {
+      "name": "sodium carbonate",
+      "note": "stronger base; use ~half the moles, add slowly"
+     }
+    ]
    },
    {
     "name": "Diethyl ether",
     "amountPerGroup": 3,
-    "unit": "mL"
+    "unit": "mL",
+    "alts": [
+     {
+      "name": "ethyl acetate",
+      "note": "extracts the amine too; top layer; dry well"
+     },
+     {
+      "name": "MTBE",
+      "note": "same layer, no peroxides"
+     }
+    ]
    }
   ]
  },
