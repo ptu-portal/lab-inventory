@@ -53,12 +53,35 @@
         const compLabel = c => `${c.name} — Batch ${batchRef(c)} — ${fmt(c.currentAmount)} ${c.unit} left — ${c.location || 'no location'}${isPast(c) ? ' — EXPIRED' : ''}`;
         const sha256 = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('');
 
-        // Best inventory item for a manual line: CAS or exact name; in-stock, non-expired, earliest expiry first.
+        // Fuzzy matching: synonyms (ethanoic = acetic ...), concentrations/filler words stripped, CAS, and aliases a teacher taught us.
+        let ALIASES = {};
+        const SYN = [[/\bethanoic acid\b/g, 'acetic acid'], [/\bsodium ethanoate\b/g, 'sodium acetate'], [/\bpotassium ethanoate\b/g, 'potassium acetate'], [/\bmethanoic acid\b/g, 'formic acid'], [/\bpotassium methanoate\b/g, 'potassium formate'], [/\bsodium methanoate\b/g, 'sodium formate'],
+            [/\bammonium hydroxide\b|\bammonia solution\b|\bnh4oh\b|\bnh3\b/g, 'ammonia'], [/\bnitric \(?v\)? acid\b/g, 'nitric acid'], [/\bsulfuric\b|\bsulphuric\b/g, 'sulfuric'], [/\bhcl\b/g, 'hydrochloric acid'], [/\bnaoh\b/g, 'sodium hydroxide'], [/\bkoh\b/g, 'potassium hydroxide'], [/\bnacl\b/g, 'sodium chloride'],
+            [/\b(distilled|deionised|deionized|demineralised|di) water\b/g, 'water'], [/\bethyl alcohol\b|\bmethylated spirits?\b/g, 'ethanol'], [/\bpropanone\b/g, 'acetone'], [/\bphenolphthalein indicator\b/g, 'phenolphthalein']];
+        const canon = x => {
+            let t = ' ' + String(x || '').toLowerCase() + ' ';
+            SYN.forEach(([re, to]) => { t = t.replace(re, to); });
+            t = t.replace(/\([^)]*\)/g, ' ').replace(/\d+([.,]\d+)?\s*(mol\s*dm\^?-?3|mol\/dm3|mol\/l|mmol|mm|m|n|%|v\/v|w\/v)\b/g, ' ').replace(/\b\d+([.,]\d+)?\b/g, ' ')
+                .replace(/\b(solution|aqueous|aq|standardised|standardized|stock|reagent|analytical|grade|lab|laboratory|pure|ar|acs|of|the)\b/g, ' ').replace(/[^a-z0-9 ]+/g, ' ');
+            return t.replace(/\s+/g, ' ').trim();
+        };
+        const aliasKey = x => canon(x).replace(/ /g, '_');
+        const saveAlias = (lineName, c) => { const k = aliasKey(lineName); return k ? window.firestore.setDoc(window.firestore.doc(window.db, 'settings', 'aliases'), { [k]: c.name }, { merge: true }) : null; };
+        const matchScore = (line, c) => {
+            const a = canon(line.name), b = canon(c.name);
+            if ((line.casNumber || '').trim() && c.casNumber === line.casNumber.trim()) return 100;
+            if (!a || !b) return 0;
+            if (a === b) return 100;
+            if (a.length >= 4 && (' ' + b + ' ').includes(' ' + a + ' ')) return 70;
+            if (b.length >= 4 && (' ' + a + ' ').includes(' ' + b + ' ')) return 60;
+            const ta = new Set(a.split(' ')), tb = new Set(b.split(' ')); const inter = [...ta].filter(x => tb.has(x)).length;
+            const j = inter / (ta.size + tb.size - inter); return j >= 0.6 ? 40 * j : 0;
+        };
         const findMatch = (line, compounds) => {
-            const cas = (line.casNumber || '').trim(); const n = norm(line.name);
-            return compounds
-                .filter(x => (cas && x.casNumber === cas) || norm(x.name) === n)
-                .sort((a, b) => ((b.currentAmount > 0) - (a.currentAmount > 0)) || (isPast(a) - isPast(b)) || (new Date(a.expiryDate) - new Date(b.expiryDate)))[0] || null;
+            const al = ALIASES[aliasKey(line.name)];
+            const pool = al ? compounds.filter(c => norm(c.name) === norm(al)) : [];
+            const cand = (pool.length ? pool.map(c => [c, 200]) : compounds.map(c => [c, matchScore(line, c)]).filter(x => x[1] > 0));
+            return cand.sort((x, y) => (y[1] - x[1]) || ((y[0].currentAmount > 0) - (x[0].currentAmount > 0)) || (isPast(x[0]) - isPast(y[0])) || (new Date(x[0].expiryDate) - new Date(y[0].expiryDate)))[0]?.[0] || null;
         };
         const stockStatus = (c, need) => {
             if (need > c.currentAmount + 1e-9) return 'insufficient';
@@ -74,15 +97,16 @@
                 const id = o.compoundId !== undefined ? o.compoundId : l.compoundId;
                 const c = compounds.find(x => x.id === id) || findMatch(l, compounds);
                 const invalid = !Number.isFinite(actual) || actual < 0;
-                const need = c && !invalid ? convert(actual, l.unit, c.unit) : null;
-                return { l, c, planned, actual, need, invalid };
+                const unit = o.unit || l.unit;
+                const need = c && !invalid ? convert(actual, unit, c.unit) : null;
+                return { l, c, planned, actual, need, invalid, unit };
             });
             const tot = {};
             rows.forEach(r => { if (r.c && r.need !== null) tot[r.c.id] = (tot[r.c.id] || 0) + r.need; });
             rows.forEach(r => {
                 r.status = r.invalid ? 'invalid' : !r.c ? 'unmatched' : r.need === null ? 'unit' : stockStatus(r.c, tot[r.c.id]);
-                r.substituted = !!r.c && norm(r.c.name) !== norm(r.l.name);
-                r.changed = !r.invalid && Math.abs(r.actual - r.planned) > 1e-9;
+                r.substituted = !!r.c && !(ALIASES[aliasKey(r.l.name)] && norm(ALIASES[aliasKey(r.l.name)]) === norm(r.c.name)) && matchScore(r.l, r.c) < 60;
+                r.changed = !r.invalid && (r.unit !== r.l.unit || Math.abs(r.actual - r.planned) > 1e-9);
             });
             return rows;
         };
@@ -313,6 +337,42 @@
             );
         };
 
+        const commitSession = async (session, rows, ov, groups, who) => {
+            const F = window.firestore, db = window.db, now = new Date().toISOString();
+        await F.runTransaction(db, async tx => {
+            const sRef = F.doc(db, 'lab_sessions', session.id);
+            const sSnap = await tx.get(sRef);
+            if (!sSnap.exists() || sSnap.data().status === 'finalized') throw new Error('This session is already finalized or no longer exists.');
+            const ids = [...new Set(rows.filter(r => r.c && r.need > 0).map(r => r.c.id))];
+            const live = {};
+            for (const id of ids) {
+                const snap = await tx.get(F.doc(db, 'compounds', id));
+                if (!snap.exists()) throw new Error('An inventory item was deleted meanwhile. Close and re-open reconciliation.');
+                live[id] = { ...snap.data(), usageHistory: snap.data().usageHistory || [] };
+            }
+            const need = {};
+            rows.forEach(r => { if (r.c && r.need > 0) need[r.c.id] = rnd((need[r.c.id] || 0) + r.need); });
+            ids.forEach(id => { if (need[id] > live[id].currentAmount + 1e-9) throw new Error(`Insufficient stock for ${live[id].name}: need ${fmt(need[id])} ${live[id].unit}, have ${fmt(live[id].currentAmount)}.`); });
+            rows.forEach(r => {
+                if (r.c && r.need > 0) {
+                    live[r.c.id].currentAmount = Math.max(0, rnd(live[r.c.id].currentAmount - r.need));
+                    live[r.c.id].usageHistory.push({ date: today(), amount: r.need, user: who, purpose: `Lab session: ${session.title} (${session.course})`, sessionId: session.id });
+                }
+            });
+            ids.forEach(id => tx.update(F.doc(db, 'compounds', id), { currentAmount: live[id].currentAmount, usageHistory: live[id].usageHistory }));
+            const log = extra => tx.set(F.doc(F.collection(db, 'usage_audit_logs')), { ts: now, teacher: who, sessionId: session.id, sessionTitle: session.title, course: session.course, ...extra });
+            rows.forEach(r => {
+                const o = ov[r.l.id];
+                const base = { manualName: r.l.name, compoundId: r.c ? r.c.id : '', compoundName: r.c ? r.c.name : '', batch: r.c ? batchRef(r.c) : '', unit: r.unit, planned: r.planned, plannedUnit: r.l.unit, actual: r.actual, delta: r.unit === r.l.unit ? rnd(r.actual - r.planned) : null, reason: o.reason, note: o.note.trim() };
+                tx.update(F.doc(db, 'session_reagents', r.l.id), { finalCompoundId: r.c ? r.c.id : '', finalCompoundName: r.c ? r.c.name : '', finalBatch: r.c ? batchRef(r.c) : '', plannedAmount: r.planned, actualAmount: r.actual, actualUnit: r.unit, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '', reason: o.reason, note: o.note.trim() });
+                log({ type: 'deduction', ...base, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '' });
+                if (r.substituted) log({ type: 'substitution', ...base, note: `Manual "${r.l.name}" → inventory "${r.c.name}" (batch ${batchRef(r.c)}). ${o.note.trim()}` });
+                if (r.changed) log({ type: 'quantity_correction', ...base });
+            });
+            tx.update(sRef, { status: 'finalized', finalizedBy: who, finalizedAt: now, actualGroups: parseFloat(groups) || session.groups });
+        });
+        };
+
         // ===================== Teacher Reconciliation Checklist =====================
         const ReconcileModal = ({ session, lines, compounds, who, onClose, toast }) => {
             const [ov, setOv] = useState(() => { const o = {}; lines.forEach(l => { o[l.id] = { actual: String(rnd(l.amountPerGroup * session.groups)), reason: '', note: '' }; }); return o; });
@@ -342,40 +402,8 @@
 
             const finalize = async () => {
                 setBusy(true); setErr('');
-                const F = window.firestore, db = window.db, now = new Date().toISOString();
                 try {
-                    await F.runTransaction(db, async tx => {
-                        const sRef = F.doc(db, 'lab_sessions', session.id);
-                        const sSnap = await tx.get(sRef);
-                        if (!sSnap.exists() || sSnap.data().status === 'finalized') throw new Error('This session is already finalized or no longer exists.');
-                        const ids = [...new Set(rows.filter(r => r.c && r.need > 0).map(r => r.c.id))];
-                        const live = {};
-                        for (const id of ids) {
-                            const snap = await tx.get(F.doc(db, 'compounds', id));
-                            if (!snap.exists()) throw new Error('An inventory item was deleted meanwhile. Close and re-open reconciliation.');
-                            live[id] = { ...snap.data(), usageHistory: snap.data().usageHistory || [] };
-                        }
-                        const need = {};
-                        rows.forEach(r => { if (r.c && r.need > 0) need[r.c.id] = rnd((need[r.c.id] || 0) + r.need); });
-                        ids.forEach(id => { if (need[id] > live[id].currentAmount + 1e-9) throw new Error(`Insufficient stock for ${live[id].name}: need ${fmt(need[id])} ${live[id].unit}, have ${fmt(live[id].currentAmount)}.`); });
-                        rows.forEach(r => {
-                            if (r.c && r.need > 0) {
-                                live[r.c.id].currentAmount = Math.max(0, rnd(live[r.c.id].currentAmount - r.need));
-                                live[r.c.id].usageHistory.push({ date: today(), amount: r.need, user: who, purpose: `Lab session: ${session.title} (${session.course})`, sessionId: session.id });
-                            }
-                        });
-                        ids.forEach(id => tx.update(F.doc(db, 'compounds', id), { currentAmount: live[id].currentAmount, usageHistory: live[id].usageHistory }));
-                        const log = extra => tx.set(F.doc(F.collection(db, 'usage_audit_logs')), { ts: now, teacher: who, sessionId: session.id, sessionTitle: session.title, course: session.course, ...extra });
-                        rows.forEach(r => {
-                            const o = ov[r.l.id];
-                            const base = { manualName: r.l.name, compoundId: r.c ? r.c.id : '', compoundName: r.c ? r.c.name : '', batch: r.c ? batchRef(r.c) : '', unit: r.l.unit, planned: r.planned, actual: r.actual, delta: rnd(r.actual - r.planned), reason: o.reason, note: o.note.trim() };
-                            tx.update(F.doc(db, 'session_reagents', r.l.id), { finalCompoundId: r.c ? r.c.id : '', finalCompoundName: r.c ? r.c.name : '', finalBatch: r.c ? batchRef(r.c) : '', plannedAmount: r.planned, actualAmount: r.actual, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '', reason: o.reason, note: o.note.trim() });
-                            log({ type: 'deduction', ...base, deducted: r.c ? r.need : 0, compoundUnit: r.c ? r.c.unit : '' });
-                            if (r.substituted) log({ type: 'substitution', ...base, note: `Manual "${r.l.name}" → inventory "${r.c.name}" (batch ${batchRef(r.c)}). ${o.note.trim()}` });
-                            if (r.changed) log({ type: 'quantity_correction', ...base });
-                        });
-                        tx.update(sRef, { status: 'finalized', finalizedBy: who, finalizedAt: now, actualGroups: parseFloat(groups) || session.groups });
-                    });
+                    await commitSession(session, rows, ov, groups, who);
                     toast('Session finalized — inventory updated!'); onClose();
                 } catch (e) { setErr(e.message); setBusy(false); }
             };
@@ -400,15 +428,15 @@
                                             <tr key={r.l.id} className={`border-b align-top ${r.status === 'unmatched' ? 'bg-amber-50' : (r.status === 'insufficient' || r.status === 'unit' || r.status === 'invalid') ? 'bg-red-50' : ''}`}>
                                                 <td className="p-2"><div className="font-medium">{r.l.name}</div><div className="text-xs text-gray-500">{fmt(r.l.amountPerGroup)} {r.l.unit}/group{r.l.casNumber ? ` • CAS ${r.l.casNumber}` : ''}</div></td>
                                                 <td className="p-2">
-                                                    <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => upd(r.l.id, { compoundId: id })} placeholder="Search inventory to map / substitute..." />
+                                                    <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => { upd(r.l.id, { compoundId: id }); const c = compounds.find(x => x.id === id); if (c) saveAlias(r.l.name, c); }} placeholder="Search inventory to map / substitute..." />
                                                     <div className="mt-1 flex items-center gap-2 flex-wrap"><Badge s={r.status} />
                                                         {r.c && <span className="text-xs text-gray-600">{fmt(r.c.currentAmount)} {r.c.unit} on record{r.need !== null && r.need > 0 && r.c.unit !== r.l.unit ? ` • deducts ${fmt(r.need)} ${r.c.unit}` : ''}</span>}
                                                         {r.substituted && <span className="text-xs text-amber-700 font-medium">substitution</span>}</div>
                                                 </td>
                                                 <td className="p-2 whitespace-nowrap">
                                                     <div className="text-xs text-gray-500">planned {fmt(r.planned)} {r.l.unit}</div>
-                                                    <div className="flex items-center gap-1"><input type="number" min="0" step="any" value={o.actual} onChange={e => upd(r.l.id, { actual: e.target.value })} className="w-24 px-2 py-1 border rounded" /><span>{r.l.unit}</span></div>
-                                                    {r.changed && <div className="text-xs text-orange-700">Δ {r.actual - r.planned > 0 ? '+' : ''}{fmt(r.actual - r.planned)} {r.l.unit}</div>}
+                                                    <div className="flex items-center gap-1"><input type="number" min="0" step="any" value={o.actual} onChange={e => upd(r.l.id, { actual: e.target.value })} className="w-24 px-2 py-1 border rounded" /><select value={o.unit || r.l.unit} onChange={e => upd(r.l.id, { unit: e.target.value })} className="px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div>
+                                                    {r.changed && r.unit === r.l.unit && <div className="text-xs text-orange-700">Δ {r.actual - r.planned > 0 ? '+' : ''}{fmt(r.actual - r.planned)} {r.l.unit}</div>}
                                                 </td>
                                                 <td className="p-2">
                                                     {need ? <div className="space-y-1">
@@ -434,29 +462,47 @@
             );
         };
 
-        // ===================== Session detail: manual + BOM side by side =====================
+        // ===================== Session detail: manual + reagents, one-click run =====================
         const SessionDetail = ({ session, lines, compounds, isAdmin, canTeach, who, onBack, onEdit, toast }) => {
             const [showRec, setShowRec] = useState(false);
-            const [nl, setNl] = useState({ name: '', casNumber: '', amountPerGroup: '', unit: 'mL', compoundId: '' });
+            const [editing, setEditing] = useState(false);
+            const [confirmRun, setConfirmRun] = useState(false);
+            const [busy, setBusy] = useState(false);
+            const [nl, setNl] = useState({ name: '', casNumber: '', amountPerGroup: '', unit: 'mL' });
             const [err, setErr] = useState('');
             const [revertReason, setRevertReason] = useState('');
             const [askRevert, setAskRevert] = useState(false);
             const done = session.status === 'finalized';
             const rows = analyze(lines, session.groups, compounds);
+            const bad = rows.filter(r => r.status !== 'ok' && r.status !== 'low');
             const opts = [...compounds].sort((a, b) => a.name.localeCompare(b.name)).map(c => ({ id: c.id, label: compLabel(c) }));
             const F = window.firestore;
             const lineDoc = id => F.doc(window.db, 'session_reagents', id);
-            const addLine = async () => {
-                const amt = parseFloat(nl.amountPerGroup);
-                if (!nl.name.trim() || !(amt > 0)) return setErr('Reagent name and amount per group (> 0) are required.');
-                try {
-                    await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, name: nl.name.trim(), casNumber: nl.casNumber.trim(), amountPerGroup: amt, unit: nl.unit, compoundId: nl.compoundId, order: Date.now() });
-                    setNl({ name: '', casNumber: '', amountPerGroup: '', unit: nl.unit, compoundId: '' }); setErr('');
-                } catch (e) { setErr(e.message); }
-            };
             const run = async fn => { try { setErr(''); await fn(); } catch (e) { setErr(e.message); } };
+            const pick = (l, id) => run(async () => { await F.updateDoc(lineDoc(l.id), { compoundId: id }); const c = compounds.find(x => x.id === id); if (c) await saveAlias(l.name, c); });
+            const addLine = () => run(async () => {
+                const amt = parseFloat(nl.amountPerGroup);
+                if (!nl.name.trim() || !(amt > 0)) throw new Error('Type the reagent name and the amount per group.');
+                await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, name: nl.name.trim(), casNumber: nl.casNumber.trim(), amountPerGroup: amt, unit: nl.unit, compoundId: '', order: Date.now() });
+                setNl({ name: '', casNumber: '', amountPerGroup: '', unit: nl.unit });
+            });
+            const importManual = () => run(async () => {
+                const have = new Set(lines.map(l => norm(l.name)));
+                const found = parseManual(session.manualText).filter(x => x.amountPerGroup > 0 && !have.has(norm(x.name)));
+                if (!found.length) throw new Error('No reagent lines found in the manual. Add a "# Reagents" heading with lines like "- Ethanol: 25 mL".');
+                let o = Date.now();
+                for (const x of found) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, ...x, casNumber: '', compoundId: '', order: o++ });
+                toast(`${found.length} reagent(s) read from the manual.`);
+            });
+            const runNow = async () => {
+                setBusy(true); setErr('');
+                const ov = {}; lines.forEach(l => { ov[l.id] = { actual: String(rnd(l.amountPerGroup * session.groups)), reason: '', note: '' }; });
+                try { await commitSession(session, analyze(lines, session.groups, compounds, ov), ov, String(session.groups), who); toast('Lab done — stock updated!'); setConfirmRun(false); }
+                catch (e) { setErr(e.message); }
+                setBusy(false);
+            };
             const revert = async () => {
-                if (revertReason.trim().length < 3) return setErr('Enter a reason for reopening this session.');
+                if (revertReason.trim().length < 3) return setErr('Type a reason for undoing this lab.');
                 const db = window.db, now = new Date().toISOString();
                 await run(async () => {
                     await F.runTransaction(db, async tx => {
@@ -464,10 +510,10 @@
                         const sSnap = await tx.get(sRef);
                         if (!sSnap.exists() || sSnap.data().status !== 'finalized') throw new Error('Session is not finalized.');
                         const fresh = [];
-                        for (const l of lines) { const s = await tx.get(lineDoc(l.id)); if (s.exists()) fresh.push({ id: s.id, ...s.data() }); }
+                        for (const l of lines) { const sn = await tx.get(lineDoc(l.id)); if (sn.exists()) fresh.push({ id: sn.id, ...sn.data() }); }
                         const ids = [...new Set(fresh.filter(l => l.finalCompoundId && l.deducted > 0).map(l => l.finalCompoundId))];
                         const live = {};
-                        for (const id of ids) { const s = await tx.get(F.doc(db, 'compounds', id)); if (s.exists()) live[id] = { ...s.data(), usageHistory: s.data().usageHistory || [] }; }
+                        for (const id of ids) { const sn = await tx.get(F.doc(db, 'compounds', id)); if (sn.exists()) live[id] = { ...sn.data(), usageHistory: sn.data().usageHistory || [] }; }
                         fresh.forEach(l => { const c = live[l.finalCompoundId]; if (c && l.deducted > 0) c.currentAmount = rnd(c.currentAmount + l.deducted); });
                         Object.keys(live).forEach(id => tx.update(F.doc(db, 'compounds', id), { currentAmount: live[id].currentAmount, usageHistory: live[id].usageHistory.filter(u => u.sessionId !== session.id) }));
                         fresh.forEach(l => {
@@ -477,90 +523,101 @@
                         });
                         tx.update(sRef, { status: 'planned', reopenedBy: who, reopenedAt: now });
                     });
-                    setAskRevert(false); setRevertReason(''); toast('Session reopened; stock restored.');
+                    setAskRevert(false); setRevertReason(''); toast('Lab undone; stock restored.');
                 });
             };
             const delSession = () => run(async () => {
                 for (const l of lines) await F.deleteDoc(lineDoc(l.id));
                 await F.deleteDoc(F.doc(window.db, 'lab_sessions', session.id));
-                toast('Session deleted.'); onBack();
-            });
-            const importManual = () => run(async () => {
-                const have = new Set(lines.map(l => norm(l.name)));
-                const found = parseManual(session.manualText).filter(x => x.amountPerGroup > 0 && !have.has(norm(x.name)));
-                if (!found.length) throw new Error('No new reagent lines found. Put them under a "# Reagents" heading as "- Ethanol 95%: 25 mL" (per group).');
-                let o = Date.now();
-                for (const x of found) await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, ...x, casNumber: '', compoundId: '', order: o++ });
-                toast(`${found.length} reagent line(s) imported from the manual.`);
+                toast('Lab deleted.'); onBack();
             });
             const url = session.manualUrl && /^https?:\/\//i.test(session.manualUrl) ? session.manualUrl : '';
-            const issues = rows.filter(r => r.status !== 'ok' && r.status !== 'low').length;
             return (
                 <div>
-                    <button onClick={onBack} className="text-blue-600 hover:underline mb-3">← All sessions</button>
+                    <button onClick={onBack} className="text-blue-600 hover:underline mb-3">← All labs</button>
                     <div className="bg-white p-5 rounded-lg shadow mb-4 flex flex-wrap justify-between gap-3">
                         <div>
                             <p className="text-sm text-gray-500">{session.course}</p>
                             <h2 className="text-2xl font-bold">{session.title}</h2>
-                            <p className="text-sm text-gray-600">{session.date} • {session.groups} group(s){session.students ? ` • ${session.students} students` : ''} • created by {session.createdBy}</p>
-                            {done && <p className="text-sm text-green-700 mt-1">🔒 Finalized by {session.finalizedBy} on {new Date(session.finalizedAt).toLocaleString()}</p>}
+                            <p className="text-sm text-gray-600">{session.date} • {session.groups} group(s){session.students ? ` • ${session.students} students` : ''}</p>
+                            {done && <p className="text-sm text-green-700 mt-1">✅ Done by {session.finalizedBy} on {new Date(session.finalizedAt).toLocaleString()}</p>}
                         </div>
                         <div className="flex flex-wrap gap-2 items-start">
-                            {(canTeach && (!done || isAdmin)) && <button onClick={() => onEdit(session)} className="px-4 py-2 border rounded-lg">Edit</button>}
-                            {!done && canTeach && <button onClick={() => setShowRec(true)} disabled={!lines.length} className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-40">Reconcile &amp; Finalize</button>}
-                            {done && isAdmin && !askRevert && <button onClick={() => setAskRevert(true)} className="px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700">Reopen / Revert</button>}
-                            {!done && isAdmin && <ConfirmBtn label="Delete" onYes={delSession} cls="px-4 py-2 border border-red-300 text-red-700 rounded-lg" />}
+                            {!done && canTeach && lines.length > 0 && <button onClick={() => (bad.length ? setShowRec(true) : setConfirmRun(true))} className="px-6 py-3 bg-green-600 text-white text-lg font-medium rounded-lg hover:bg-green-700">▶ Run lab → deduct</button>}
+                            {done && isAdmin && !askRevert && <button onClick={() => setAskRevert(true)} className="px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700">Undo</button>}
+                            {canTeach && (!done || isAdmin) && <button onClick={() => setEditing(!editing)} className={`px-4 py-2 border rounded-lg ${editing ? 'bg-blue-50 border-blue-400' : ''}`}>✏️ {editing ? 'Close edit' : 'Edit'}</button>}
                         </div>
                     </div>
+                    {!done && canTeach && bad.length > 0 && lines.length > 0 && <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded">{bad.length} reagent(s) need a shelf item. Pick it in the list below (it is remembered next time) or press Run.</div>}
+                    {confirmRun && (
+                        <div className="mb-4 bg-green-50 border border-green-300 p-4 rounded-lg">
+                            <p className="font-medium mb-2">Take this from stock?</p>
+                            <ul className="text-sm mb-3 list-disc ml-5">{rows.map(r => <li key={r.l.id}>{r.l.name} → {r.c ? r.c.name : '?'}: <strong>−{fmt(r.planned)} {r.l.unit}</strong></li>)}</ul>
+                            <div className="flex gap-2">
+                                <button onClick={runNow} disabled={busy} className="px-5 py-2 bg-green-600 text-white rounded-lg disabled:opacity-50">{busy ? 'Working…' : 'Yes, deduct'}</button>
+                                <button onClick={() => { setConfirmRun(false); setShowRec(true); }} className="px-4 py-2 border rounded-lg">Change amounts…</button>
+                                <button onClick={() => setConfirmRun(false)} className="px-4 py-2 border rounded-lg">Cancel</button>
+                            </div>
+                        </div>
+                    )}
                     {askRevert && (
                         <div className="bg-orange-50 border border-orange-200 p-4 rounded-lg mb-4">
-                            <p className="font-medium mb-2">Reopen this session? All deducted amounts are returned to inventory and the session unlocks.</p>
-                            <div className="flex gap-2"><input value={revertReason} onChange={e => setRevertReason(e.target.value)} placeholder="Reason (required)" className="flex-1 px-3 py-2 border rounded-lg" />
-                                <button onClick={revert} className="px-4 py-2 bg-orange-600 text-white rounded-lg">Confirm revert</button><button onClick={() => setAskRevert(false)} className="px-4 py-2 border rounded-lg">Cancel</button></div>
+                            <p className="font-medium mb-2">Undo this lab? The amounts go back into stock.</p>
+                            <div className="flex gap-2"><input value={revertReason} onChange={e => setRevertReason(e.target.value)} placeholder="Why? (required)" className="flex-1 px-3 py-2 border rounded-lg" />
+                                <button onClick={revert} className="px-4 py-2 bg-orange-600 text-white rounded-lg">Undo lab</button><button onClick={() => setAskRevert(false)} className="px-4 py-2 border rounded-lg">Cancel</button></div>
                         </div>
                     )}
                     {err && <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{err}</div>}
                     <div className="grid lg:grid-cols-2 gap-4 items-start">
                         <div className="bg-white p-5 rounded-lg shadow max-h-[80vh] overflow-auto">
-                            <h3 className="text-lg font-bold mb-2">📖 Lab Manual</h3>
+                            <h3 className="text-lg font-bold mb-2">📖 Manual</h3>
                             {session.manualText && <div className="text-sm text-gray-800" dangerouslySetInnerHTML={{ __html: renderMd(session.manualText) }} />}
                             {url && <div className="mt-3"><a href={url} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline text-sm">Open manual in new tab ↗</a>
                                 <iframe src={embedUrl(url)} title="Lab manual" referrerPolicy="no-referrer" className="w-full h-[60vh] border rounded mt-2" /></div>}
-                            {!session.manualText && !url && <p className="text-gray-500 text-sm">No manual attached. Use Edit to paste protocol text or add a link.</p>}
+                            {!session.manualText && !url && <p className="text-gray-500 text-sm">No manual yet. Press Edit → “Lab info”.</p>}
                         </div>
                         <div className="bg-white p-5 rounded-lg shadow overflow-x-auto">
-                            <div className="flex justify-between items-center mb-2"><h3 className="text-lg font-bold">🧪 Bill of Materials</h3>
-                                {!done && canTeach && session.manualText && <button onClick={importManual} className="text-sm text-blue-600 hover:underline">⬇ Import reagents from manual</button>}
-                                {!done && issues > 0 && <span className="text-xs text-amber-700">{issues} line(s) need attention</span>}</div>
-                            {lines.length === 0 ? <p className="text-gray-500 text-sm mb-3">No reagents yet. Add the first one below.</p> : (
+                            <div className="flex justify-between items-center mb-2"><h3 className="text-lg font-bold">🧪 Reagents</h3>
+                                {canTeach && !done && session.manualText && (lines.length === 0 || editing) && <button onClick={importManual} className="text-sm text-blue-600 hover:underline">⬇ Read reagents from manual</button>}</div>
+                            {lines.length === 0 ? <p className="text-gray-500 text-sm mb-3">No reagents yet. Press “Read reagents from manual”, or Edit → add them.</p> : (
                                 <table className="w-full text-sm">
-                                    <thead><tr className="text-left border-b"><th className="p-1">Reagent</th><th className="p-1">/ group</th><th className="p-1">{done ? 'Planned → Actual' : 'Total planned'}</th><th className="p-1">{done ? 'Deducted from' : 'Inventory item'}</th><th className="p-1">{done ? 'Reason' : 'Status'}</th><th /></tr></thead>
+                                    <thead><tr className="text-left border-b"><th className="p-1">Reagent</th><th className="p-1">{done ? 'Planned → Used' : 'Needed'}</th><th className="p-1">From shelf</th><th className="p-1">{done ? 'Note' : ''}</th>{editing && !done && <th />}</tr></thead>
                                     <tbody>
                                         {rows.map(r => (
                                             <tr key={r.l.id} className="border-b align-top">
-                                                <td className="p-1 font-medium">{r.l.name}{r.l.casNumber && <div className="text-xs text-gray-500 font-normal">CAS {r.l.casNumber}</div>}</td>
-                                                <td className="p-1 whitespace-nowrap">{done || !canTeach ? fmt(r.l.amountPerGroup) : <input key={r.l.id + r.l.amountPerGroup} type="number" step="any" defaultValue={r.l.amountPerGroup} onBlur={e => { const v = parseFloat(e.target.value); if (v > 0 && v !== r.l.amountPerGroup) run(() => F.updateDoc(lineDoc(r.l.id), { amountPerGroup: v })); }} className="w-20 px-1 border rounded" />} {r.l.unit}</td>
-                                                <td className="p-1 whitespace-nowrap">{done ? `${fmt(r.l.plannedAmount)} → ${fmt(r.l.actualAmount)} ${r.l.unit}` : `${fmt(r.planned)} ${r.l.unit}`}</td>
-                                                <td className="p-1">{done ? <span>{r.l.finalCompoundName || '— (skipped)'}<div className="text-xs text-gray-500">{r.l.finalBatch}{r.l.deducted ? ` • −${fmt(r.l.deducted)} ${r.l.compoundUnit}` : ''}</div></span>
-                                                    : canTeach ? <Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => run(() => F.updateDoc(lineDoc(r.l.id), { compoundId: id }))} placeholder="Unmatched — search to map" />
-                                                        : <span>{r.c ? compLabel(r.c) : '—'}</span>}</td>
-                                                <td className="p-1">{done ? <span className="text-xs">{r.l.reason}{r.l.note ? ` — ${r.l.note}` : ''}</span> : <Badge s={r.status} />}</td>
-                                                <td className="p-1">{!done && canTeach && <button onClick={() => run(() => F.deleteDoc(lineDoc(r.l.id)))} className="text-red-600" title="Remove">✕</button>}</td>
+                                                <td className="p-1 font-medium">{r.l.name}</td>
+                                                <td className="p-1 whitespace-nowrap">{done ? `${fmt(r.l.plannedAmount)} ${r.l.unit} → ${fmt(r.l.actualAmount)} ${r.l.actualUnit || r.l.unit}`
+                                                    : editing ? <span><input key={r.l.id + r.l.amountPerGroup} type="number" step="any" defaultValue={r.l.amountPerGroup} onBlur={e => { const v = parseFloat(e.target.value); if (v > 0 && v !== r.l.amountPerGroup) run(() => F.updateDoc(lineDoc(r.l.id), { amountPerGroup: v })); }} className="w-16 px-1 border rounded" /> {r.l.unit}/group</span>
+                                                        : `${fmt(r.planned)} ${r.l.unit}`}</td>
+                                                <td className="p-1">{done ? <span>{r.l.finalCompoundName || '— skipped'}<div className="text-xs text-gray-500">{r.l.finalBatch}</div></span>
+                                                    : (!r.c || editing || r.status === 'insufficient') && canTeach ? <div><Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => pick(r.l, id)} placeholder="Pick from shelf…" /><div className="mt-1"><Badge s={r.status} /></div></div>
+                                                        : <span>{r.c ? r.c.name : '—'}<div className="text-xs text-gray-500">{r.c ? `${batchRef(r.c)} · ${fmt(r.c.currentAmount)} ${r.c.unit} left` : ''}</div><Badge s={r.status} /></span>}</td>
+                                                <td className="p-1 text-xs">{done && `${r.l.reason || ''}${r.l.note ? ` — ${r.l.note}` : ''}`}</td>
+                                                {editing && !done && <td className="p-1"><button onClick={() => run(() => F.deleteDoc(lineDoc(r.l.id)))} className="text-red-600" title="Remove">✕</button></td>}
                                             </tr>
                                         ))}
                                     </tbody>
                                 </table>
                             )}
-                            {!done && canTeach && (
-                                <div className="mt-4 pt-4 border-t grid grid-cols-6 gap-2 items-end">
-                                    <div className="col-span-3"><label className="text-xs text-gray-600">Reagent name (as in manual)</label><input value={nl.name} onChange={e => setNl({ ...nl, name: e.target.value })} className="w-full px-2 py-1 border rounded" placeholder="Ethanol 95%" /></div>
-                                    <div className="col-span-3"><label className="text-xs text-gray-600">CAS (optional)</label><input value={nl.casNumber} onChange={e => setNl({ ...nl, casNumber: e.target.value })} className="w-full px-2 py-1 border rounded" /></div>
-                                    <div className="col-span-2"><label className="text-xs text-gray-600">Amount per group</label><input type="number" step="any" value={nl.amountPerGroup} onChange={e => setNl({ ...nl, amountPerGroup: e.target.value })} className="w-full px-2 py-1 border rounded" /></div>
-                                    <div><label className="text-xs text-gray-600">Unit</label><select value={nl.unit} onChange={e => setNl({ ...nl, unit: e.target.value })} className="w-full px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select></div>
-                                    <div className="col-span-3"><label className="text-xs text-gray-600">Map to inventory (optional)</label><Combo options={opts} value={nl.compoundId} onChange={id => setNl({ ...nl, compoundId: id })} placeholder="Auto-match by name" /></div>
-                                    <button onClick={addLine} className="col-span-6 bg-blue-600 text-white py-2 rounded hover:bg-blue-700">Add reagent</button>
+                            {editing && !done && (
+                                <div className="mt-4 pt-4 border-t">
+                                    <p className="text-sm font-medium mb-2">Add a reagent</p>
+                                    <div className="grid grid-cols-6 gap-2 items-end">
+                                        <input value={nl.name} onChange={e => setNl({ ...nl, name: e.target.value })} className="col-span-3 px-2 py-1 border rounded" placeholder="Name, e.g. Ethanol" />
+                                        <input type="number" step="any" value={nl.amountPerGroup} onChange={e => setNl({ ...nl, amountPerGroup: e.target.value })} className="col-span-2 px-2 py-1 border rounded" placeholder="per group" />
+                                        <select value={nl.unit} onChange={e => setNl({ ...nl, unit: e.target.value })} className="px-1 py-1 border rounded">{Object.keys(UNITS).map(u => <option key={u}>{u}</option>)}</select>
+                                        <button onClick={addLine} className="col-span-6 bg-blue-600 text-white py-2 rounded hover:bg-blue-700">Add</button>
+                                    </div>
                                 </div>
                             )}
+                            {editing && (
+                                <div className="mt-4 pt-4 border-t flex flex-wrap gap-2">
+                                    {!done && <button onClick={() => onEdit(session)} className="px-3 py-1 border rounded text-sm">Lab info (title, date, groups, manual)</button>}
+                                    {done && <button onClick={() => onEdit(session)} className="px-3 py-1 border rounded text-sm">Lab info (title, date, manual)</button>}
+                                    {isAdmin && !done && <ConfirmBtn label="Delete lab" onYes={delSession} cls="px-3 py-1 border border-red-300 text-red-700 rounded text-sm" />}
+                                </div>
+                            )}
+                            {!done && canTeach && lines.length > 0 && !editing && <button onClick={() => setShowRec(true)} className="mt-3 text-sm text-blue-600 hover:underline">Change amounts or reagents used…</button>}
                         </div>
                     </div>
                     {showRec && <ReconcileModal session={session} lines={lines} compounds={compounds} who={who} toast={toast} onClose={() => setShowRec(false)} />}
@@ -598,10 +655,10 @@
                     {sel ? <SessionDetail session={sel} lines={linesOf(sel.id)} compounds={compounds} isAdmin={isAdmin} canTeach={canTeach} who={who} toast={toast} onBack={() => setSelId(null)} onEdit={s => setForm(s)} /> : (
                         <div>
                             <div className="flex justify-between items-center mb-4">
-                                <h2 className="text-2xl font-bold">Lab Sessions &amp; Manuals</h2>
+                                <h2 className="text-2xl font-bold">Labs</h2>
                                 <div className="flex gap-2">
                                     {isAdmin && <label className="px-4 py-2 border rounded-lg cursor-pointer hover:bg-gray-50" title="Import a sessions .json (see sample_sessions.json)">Import sessions (.json)<input type="file" accept=".json" className="hidden" onChange={importJson} /></label>}
-                                    {canTeach && <button onClick={() => setForm({})} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700">+ New Session</button>}
+                                    {canTeach && <button onClick={() => setForm({})} className="bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700">+ New lab</button>}
                                 </div>
                             </div>
                             {sorted.length === 0 ? <div className="bg-white p-8 rounded-lg shadow text-center text-gray-500">No lab sessions yet.</div> : (
@@ -693,7 +750,7 @@
                                         <td className="p-2">{l.teacher}</td>
                                         <td className="p-2">{l.sessionTitle}<div className="text-xs text-gray-500">{l.course}</div></td>
                                         <td className="p-2">{l.manualName}{l.compoundName && l.compoundName !== l.manualName ? ` → ${l.compoundName}` : ''}<div className="text-xs text-gray-500">{l.batch}</div></td>
-                                        <td className="p-2 whitespace-nowrap">{fmt(l.planned)} {l.unit}</td>
+                                        <td className="p-2 whitespace-nowrap">{fmt(l.planned)} {l.plannedUnit || l.unit}</td>
                                         <td className="p-2 whitespace-nowrap">{fmt(l.actual)} {l.unit}</td>
                                         <td className={`p-2 whitespace-nowrap ${l.delta > 0 ? 'text-red-600' : l.delta < 0 ? 'text-blue-600' : ''}`}>{l.delta > 0 ? '+' : ''}{fmt(l.delta)}</td>
                                         <td className="p-2">{l.reason}{l.note ? ` — ${l.note}` : ''}</td>
@@ -742,6 +799,7 @@
             const [sessionLines, setSessionLines] = useState([]);
             const [auditLogs, setAuditLogs] = useState([]);
             const [syncError, setSyncError] = useState('');
+            const [aliasTick, setAliasTick] = useState(0);
             const [showRole, setShowRole] = useState(false);
             const [editC, setEditC] = useState(null);
             const [me, setMe] = useState(() => { try { return JSON.parse(sessionStorage.getItem('labRole')) || { role: 'viewer', name: '' }; } catch (e) { return { role: 'viewer', name: '' }; } });
@@ -794,9 +852,12 @@
                     const unsubLines = F.onSnapshot(F.collection(window.db, 'session_reagents'), snap => setSessionLines(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr);
                     const unsubAudit = F.onSnapshot(F.query(F.collection(window.db, 'usage_audit_logs'), F.orderBy('ts', 'desc'), F.limit(5000)), snap => setAuditLogs(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr);
 
+                    const unsubAlias = F.onSnapshot(F.doc(window.db, 'settings', 'aliases'), snap => { ALIASES = snap.exists() ? snap.data() : {}; setAliasTick(t => t + 1); }, () => {});
+
                     return () => {
                         unsubscribe();
                         unsubscribeDeleted();
+                        unsubAlias();
                         unsubSessions();
                         unsubLines();
                         unsubAudit();
@@ -1136,14 +1197,14 @@
                         </div>
                     </div>
 
-                    {syncError && <div className="bg-red-50 border-b border-red-200 text-red-700 px-6 py-2 text-sm">Cloud sync problem: {syncError} — publish the rules from firestore.rules in the Firebase console.</div>}
+                    {syncError && <div className="bg-red-50 border-b border-red-200 text-red-700 px-6 py-1 text-xs flex justify-between"><span>Some data could not load. Ask the admin to publish the Firestore rules.</span><button onClick={() => setSyncError('')} className="font-bold">✕</button></div>}
                     <div className="bg-white border-b">
                         <div className="max-w-7xl mx-auto px-6 flex justify-between items-center">
                             <div className="flex gap-1">
                                 <button onClick={() => setTab('search')} className={`px-6 py-4 font-medium ${tab === 'search' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Search</button>
                                 {isAdmin && <button onClick={() => setTab('register')} className={`px-6 py-4 font-medium ${tab === 'register' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Register</button>}
-                                {canTeach && <button onClick={() => setTab('sessions')} className={`px-6 py-4 font-medium ${tab === 'sessions' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Lab Sessions &amp; Manuals</button>}
-                                {canTeach && <button onClick={() => setTab('audit')} className={`px-6 py-4 font-medium ${tab === 'audit' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Audit Log</button>}
+                                {canTeach && <button onClick={() => setTab('sessions')} className={`px-6 py-4 font-medium ${tab === 'sessions' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Labs</button>}
+                                {canTeach && <button onClick={() => setTab('audit')} className={`px-6 py-4 font-medium ${tab === 'audit' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>History</button>}
                             </div>
                             <button onClick={() => setShowExport(true)} className="bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700 my-2">Export Excel</button>
                         </div>
