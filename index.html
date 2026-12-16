@@ -77,6 +77,19 @@
             const ta = new Set(a.split(' ')), tb = new Set(b.split(' ')); const inter = [...ta].filter(x => tb.has(x)).length;
             const j = inter / (ta.size + tb.size - inter); return j >= 0.6 ? 40 * j : 0;
         };
+        const looseScore = (line, c) => {
+            const sc = matchScore(line, c); if (sc) return sc;
+            const ta = canon(line.name).split(' ').filter(w => w.length >= 4), tb = canon(c.name).split(' ');
+            const near = (x, y) => { if (x === y) return true; if (x.length < 5 || Math.abs(x.length - y.length) > 1) return false; let i = 0, j = 0, d = 0; while (i < x.length && j < y.length) { if (x[i] === y[j]) { i++; j++; } else { if (++d > 1) return false; if (x.length > y.length) i++; else if (x.length < y.length) j++; else { i++; j++; } } } return d + (x.length - i) + (y.length - j) <= 1; };
+            return ta.length ? 10 * ta.filter(w => tb.some(v => near(w, v))).length / ta.length : 0;
+        };
+        // Top 3 distinct shelf names for a manual line, best batch (in stock, oldest expiry) of each.
+        const suggest = (line, compounds) => {
+            const seen = new Set();
+            return compounds.map(c => [c, looseScore(line, c)]).filter(x => x[1] > 0)
+                .sort((x, y) => (y[1] - x[1]) || ((y[0].currentAmount > 0) - (x[0].currentAmount > 0)) || (isPast(x[0]) - isPast(y[0])) || (new Date(x[0].expiryDate) - new Date(y[0].expiryDate)))
+                .map(x => x[0]).filter(c => { const k = norm(c.name); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 3);
+        };
         const findMatch = (line, compounds) => {
             const al = ALIASES[aliasKey(line.name)];
             const pool = al ? compounds.filter(c => norm(c.name) === norm(al)) : [];
@@ -486,6 +499,12 @@
                 await F.addDoc(F.collection(window.db, 'session_reagents'), { sessionId: session.id, name: nl.name.trim(), casNumber: nl.casNumber.trim(), amountPerGroup: amt, unit: nl.unit, compoundId: '', order: Date.now() });
                 setNl({ name: '', casNumber: '', amountPerGroup: '', unit: nl.unit });
             });
+            const sugg = {}; rows.forEach(r => { if (!r.c) sugg[r.l.id] = suggest(r.l, compounds); });
+            const acceptAll = () => run(async () => {
+                let n = 0;
+                for (const r of rows) { const c = (sugg[r.l.id] || [])[0]; if (c) { await F.updateDoc(lineDoc(r.l.id), { compoundId: c.id }); await saveAlias(r.l.name, c); n++; } }
+                toast(`${n} reagent(s) matched.`);
+            });
             const importManual = () => run(async () => {
                 const have = new Set(lines.map(l => norm(l.name)));
                 const found = parseManual(session.manualText).filter(x => x.amountPerGroup > 0 && !have.has(norm(x.name)));
@@ -548,7 +567,7 @@
                             {canTeach && (!done || isAdmin) && <button onClick={() => setEditing(!editing)} className={`px-4 py-2 border rounded-lg ${editing ? 'bg-blue-50 border-blue-400' : ''}`}>✏️ {editing ? 'Close edit' : 'Edit'}</button>}
                         </div>
                     </div>
-                    {!done && canTeach && bad.length > 0 && lines.length > 0 && <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded">{bad.length} reagent(s) need a shelf item. Pick it in the list below (it is remembered next time) or press Run.</div>}
+                    {!done && canTeach && bad.length > 0 && lines.length > 0 && <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded flex flex-wrap items-center gap-3"><span>{bad.length} reagent(s) need a shelf item. Tap a suggestion below (remembered next time).</span>{Object.values(sugg).some(a => a.length) && <button onClick={acceptAll} className="px-3 py-1 bg-amber-600 text-white rounded">✨ Accept all best matches</button>}</div>}
                     {confirmRun && (
                         <div className="mb-4 bg-green-50 border border-green-300 p-4 rounded-lg">
                             <p className="font-medium mb-2">Take this from stock?</p>
@@ -590,8 +609,11 @@
                                                     : editing ? <span><input key={r.l.id + r.l.amountPerGroup} type="number" step="any" defaultValue={r.l.amountPerGroup} onBlur={e => { const v = parseFloat(e.target.value); if (v > 0 && v !== r.l.amountPerGroup) run(() => F.updateDoc(lineDoc(r.l.id), { amountPerGroup: v })); }} className="w-16 px-1 border rounded" /> {r.l.unit}/group</span>
                                                         : `${fmt(r.planned)} ${r.l.unit}`}</td>
                                                 <td className="p-1">{done ? <span>{r.l.finalCompoundName || '— skipped'}<div className="text-xs text-gray-500">{r.l.finalBatch}</div></span>
-                                                    : (!r.c || editing || r.status === 'insufficient') && canTeach ? <div><Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => pick(r.l, id)} placeholder="Pick from shelf…" /><div className="mt-1"><Badge s={r.status} /></div></div>
-                                                        : <span>{r.c ? r.c.name : '—'}<div className="text-xs text-gray-500">{r.c ? `${batchRef(r.c)} · ${fmt(r.c.currentAmount)} ${r.c.unit} left` : ''}</div><Badge s={r.status} /></span>}</td>
+                                                    : !r.c && canTeach ? <div><div className="flex flex-wrap gap-1 mb-1">{(sugg[r.l.id] || []).map(c => <button key={c.id} onClick={() => pick(r.l, c.id)} className="px-2 py-1 bg-blue-50 border border-blue-200 text-blue-800 rounded-full text-xs hover:bg-blue-100">{c.name}</button>)}</div><Combo options={opts} value="" onChange={id => pick(r.l, id)} placeholder="Search shelf…" /><div className="mt-1"><Badge s={r.status} /></div></div>
+                                                        : <div>{r.c ? r.c.name : '—'}
+                                                            {r.c && canTeach && (() => { const bs = compounds.filter(x => norm(x.name) === norm(r.c.name)).sort((a, b) => (new Date(a.expiryDate) - new Date(b.expiryDate))); return bs.length > 1 ? <select value={r.c.id} onChange={e => run(() => F.updateDoc(lineDoc(r.l.id), { compoundId: e.target.value }))} className="block mt-1 px-1 py-1 border rounded text-xs max-w-[16rem]">{bs.map(x => <option key={x.id} value={x.id}>{`${batchRef(x)} · ${fmt(x.currentAmount)} ${x.unit} · exp ${x.expiryDate}`}</option>)}</select> : <div className="text-xs text-gray-500">{`${batchRef(r.c)} · ${fmt(r.c.currentAmount)} ${r.c.unit} left`}</div>; })()}
+                                                            {editing && canTeach && <div className="mt-1"><Combo options={opts} value={r.c ? r.c.id : ''} onChange={id => pick(r.l, id)} placeholder="Change item…" /></div>}
+                                                            <div className="mt-1"><Badge s={r.status} /></div></div>}</td>
                                                 <td className="p-1 text-xs">{done && `${r.l.reason || ''}${r.l.note ? ` — ${r.l.note}` : ''}`}</td>
                                                 {editing && !done && <td className="p-1"><button onClick={() => run(() => F.deleteDoc(lineDoc(r.l.id)))} className="text-red-600" title="Remove">✕</button></td>}
                                             </tr>
@@ -774,7 +796,10 @@
             const [password, setPassword] = useState('');
             const [confirmPassword, setConfirmPassword] = useState('');
             const [error, setError] = useState('');
-            const [tab, setTab] = useState('search');
+            const [tab, setTab] = useState('home');
+            const [stockFilter, setStockFilter] = useState('all');
+            const [sortBy, setSortBy] = useState('name');
+            const [expandedId, setExpandedId] = useState(null);
             const [compounds, setCompounds] = useState([]);
             const [deletedCompounds, setDeletedCompounds] = useState([]);
             const [search, setSearch] = useState('');
@@ -1118,7 +1143,17 @@
                 showSuccessNotification('Excel file exported successfully!');
             };
 
-            const filtered = compounds.filter(c => c.name.toLowerCase().includes(search.toLowerCase()) || c.casNumber.includes(search) || c.location.toLowerCase().includes(search.toLowerCase()));
+            const q = search.toLowerCase();
+            const kind = c => (c.currentAmount === 0 ? 'empty' : status(c).t === 'expired' ? 'expired' : status(c).t === 'warning' ? 'expiring' : c.currentAmount / c.initialAmount < 0.2 ? 'low' : 'ok');
+            const cnt = { low: 0, expiring: 0, expired: 0, empty: 0 };
+            compounds.forEach(c => { const k = kind(c); if (cnt[k] !== undefined) cnt[k]++; });
+            const stock = compounds.filter(c => (stockFilter === 'all' || kind(c) === stockFilter) && ((c.name || '').toLowerCase().includes(q) || (c.casNumber || '').includes(search) || (c.location || '').toLowerCase().includes(q)))
+                .sort((a, b) => sortBy === 'expiry' ? (a.expiryDate || '').localeCompare(b.expiryDate || '') : sortBy === 'amount' ? a.currentAmount / a.initialAmount - b.currentAmount / b.initialAmount : (a.name || '').localeCompare(b.name || ''));
+            const attention = compounds.filter(c => ['expired', 'expiring', 'low'].includes(kind(c))).sort((a, b) => (a.expiryDate || '').localeCompare(b.expiryDate || '')).slice(0, 8);
+            const nextLabs = sessions.filter(s => s.status !== 'finalized').sort((a, b) => (a.date || '').localeCompare(b.date || '')).slice(0, 6).map(s => {
+                const ls = sessionLines.filter(l => l.sessionId === s.id); const rows = analyze(ls, s.groups, compounds);
+                return { s, st: !ls.length ? 'none' : rows.some(r => r.status === 'unmatched' || r.status === 'unit') ? 'match' : rows.some(r => r.status === 'insufficient') ? 'short' : 'ready' };
+            });
 
             if (loading) return (
                 <div className="min-h-screen bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center">
@@ -1170,7 +1205,7 @@
             );
 
             return (
-                <div className="min-h-screen bg-gray-50">
+                <div className="min-h-screen bg-slate-100">
                     {showSuccess && (
                         <div className="fixed top-4 right-4 z-50 bg-green-500 text-white px-6 py-4 rounded-lg shadow-lg animate-bounce">
                             <div className="flex items-center gap-3">
@@ -1180,76 +1215,91 @@
                         </div>
                     )}
 
-                    <div className="bg-blue-600 text-white p-6">
-                        <div className="max-w-7xl mx-auto flex justify-between items-center">
-                            <div>
-                                <h1 className="text-3xl font-bold">Lab Inventory System ☁️</h1>
-                                <p className="text-blue-100 text-sm">Cloud-based • Real-time sync • {compounds.length} compounds</p>
-                            </div>
-                            <div className="flex items-center gap-4">
-                                <div className="text-right">
-                                    <p className="text-sm text-blue-100">Logged in as</p>
-                                    <p className="font-medium">{user.email}</p>
-                                </div>
-                                <button onClick={() => setShowRole(true)} className="bg-white text-blue-700 px-4 py-2 rounded hover:bg-blue-50" title="Switch role">{me.role === 'admin' ? '🛡 Admin' : me.role === 'teacher' ? '🎓 Teacher' : '👁 Viewer'}{me.name ? ` · ${me.name}` : ''}</button>
-                                <button onClick={logout} className="bg-blue-700 px-4 py-2 rounded hover:bg-blue-800">Logout</button>
-                            </div>
+                    <header className="bg-slate-900 text-white">
+                        <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+                            <div className="font-bold text-lg mr-2">🧪 Lab Inventory</div>
+                            <nav className="flex gap-1 flex-1 overflow-x-auto">
+                                {[['home', '🏠 Home', true], ['search', '📦 Stock', true], ['sessions', '🧫 Labs', canTeach], ['audit', '🕘 History', canTeach], ['register', '➕ Add stock', isAdmin]].filter(t => t[2]).map(([id, label]) => (
+                                    <button key={id} onClick={() => setTab(id)} className={`px-4 py-2 rounded-lg whitespace-nowrap text-sm font-medium ${tab === id ? 'bg-white text-slate-900' : 'text-slate-200 hover:bg-slate-700'}`}>{label}</button>
+                                ))}
+                            </nav>
+                            <input value={search} onChange={e => { setSearch(e.target.value); setTab('search'); }} placeholder="🔍 Search name, CAS, shelf…" className="px-3 py-2 rounded-lg text-sm text-slate-900 w-56" />
+                            <button onClick={() => setShowRole(true)} className="bg-slate-700 px-3 py-2 rounded-lg text-sm hover:bg-slate-600" title="Switch role">{me.role === 'admin' ? '🛡 Admin' : me.role === 'teacher' ? '🎓 Teacher' : '👁 Viewer'}{me.name ? ` · ${me.name}` : ''}</button>
+                            <button onClick={logout} className="text-slate-300 hover:text-white text-sm">Logout</button>
                         </div>
-                    </div>
-
+                    </header>
                     {syncError && <div className="bg-red-50 border-b border-red-200 text-red-700 px-6 py-1 text-xs flex justify-between"><span>Some data could not load. Ask the admin to publish the Firestore rules.</span><button onClick={() => setSyncError('')} className="font-bold">✕</button></div>}
-                    <div className="bg-white border-b">
-                        <div className="max-w-7xl mx-auto px-6 flex justify-between items-center">
-                            <div className="flex gap-1">
-                                <button onClick={() => setTab('search')} className={`px-6 py-4 font-medium ${tab === 'search' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Search</button>
-                                {isAdmin && <button onClick={() => setTab('register')} className={`px-6 py-4 font-medium ${tab === 'register' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Register</button>}
-                                {canTeach && <button onClick={() => setTab('sessions')} className={`px-6 py-4 font-medium ${tab === 'sessions' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>Labs</button>}
-                                {canTeach && <button onClick={() => setTab('audit')} className={`px-6 py-4 font-medium ${tab === 'audit' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-gray-600'}`}>History</button>}
-                            </div>
-                            <button onClick={() => setShowExport(true)} className="bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700 my-2">Export Excel</button>
-                        </div>
-                    </div>
 
-                    <div className="max-w-7xl mx-auto p-6">
+                    <div className="max-w-7xl mx-auto p-4 md:p-6">
+                        {tab === 'home' && (
+                            <div>
+                                <h2 className="text-2xl font-bold mb-4">Hello{me.name ? `, ${me.name}` : ''} 👋</h2>
+                                <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6">
+                                    {[['Items', compounds.length, 'all', 'text-slate-800'], ['Low', cnt.low, 'low', 'text-orange-600'], ['Expiring soon', cnt.expiring, 'expiring', 'text-yellow-600'], ['Expired', cnt.expired, 'expired', 'text-red-600'], ['Empty', cnt.empty, 'empty', 'text-gray-500']].map(([l, n, f, c]) => (
+                                        <button key={l} onClick={() => { setStockFilter(f); setTab('search'); }} className="bg-white rounded-xl shadow p-4 text-left hover:shadow-md"><div className={`text-3xl font-bold ${c}`}>{n}</div><div className="text-sm text-gray-500">{l}</div></button>
+                                    ))}
+                                </div>
+                                <div className="grid md:grid-cols-2 gap-4">
+                                    <div className="bg-white rounded-xl shadow p-5">
+                                        <div className="flex justify-between items-center mb-3"><h3 className="font-bold">Next labs</h3>{canTeach && <button onClick={() => setTab('sessions')} className="text-sm text-blue-600">All labs →</button>}</div>
+                                        {nextLabs.length === 0 ? <p className="text-sm text-gray-500">No planned labs.</p> : nextLabs.map(({ s, st }) => (
+                                            <div key={s.id} className="flex justify-between items-center py-2 border-b last:border-0">
+                                                <div><div className="font-medium">{s.title}</div><div className="text-xs text-gray-500">{s.course} · {s.date} · {s.groups} groups</div></div>
+                                                <span className={`px-2 py-1 rounded-full text-xs ${st === 'ready' ? 'bg-green-100 text-green-800' : st === 'match' ? 'bg-amber-100 text-amber-800' : st === 'short' ? 'bg-red-100 text-red-800' : 'bg-gray-100 text-gray-600'}`}>{st === 'ready' ? 'Ready' : st === 'match' ? 'Needs matching' : st === 'short' ? 'Short on stock' : 'No reagents'}</span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                    <div className="bg-white rounded-xl shadow p-5">
+                                        <h3 className="font-bold mb-3">Needs attention</h3>
+                                        {attention.length === 0 ? <p className="text-sm text-gray-500">Nothing to worry about ✅</p> : attention.map(c => { const st = status(c); return (
+                                            <div key={c.id} className="flex justify-between items-center py-2 border-b last:border-0"><div><div className="font-medium">{c.name}</div><div className="text-xs text-gray-500">{c.location} · {fmt(c.currentAmount)} {c.unit}</div></div>
+                                                <span className={`px-2 py-1 rounded-full text-xs ${st.t === 'expired' ? 'bg-red-100 text-red-800' : st.t === 'warning' ? 'bg-yellow-100 text-yellow-800' : 'bg-orange-100 text-orange-800'}`}>{st.t === 'low' || c.currentAmount / c.initialAmount < 0.2 ? 'Low' : st.m}</span></div>); })}
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
                         {tab === 'search' && (
                             <div>
-                                <div className="bg-white p-4 rounded-lg shadow mb-6">
-                                    <input type="text" placeholder="Search..." value={search} onChange={e => setSearch(e.target.value)} className="w-full px-4 py-2 border rounded-lg" />
+                                <div className="flex flex-wrap items-center gap-2 mb-4">
+                                    {[['all', 'All', compounds.length], ['low', 'Low', cnt.low], ['expiring', 'Expiring', cnt.expiring], ['expired', 'Expired', cnt.expired], ['empty', 'Empty', cnt.empty]].map(([f, l, n]) => (
+                                        <button key={f} onClick={() => setStockFilter(f)} className={`px-3 py-1 rounded-full text-sm border ${stockFilter === f ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-gray-700'}`}>{l} <span className="opacity-70">{n}</span></button>
+                                    ))}
+                                    <select value={sortBy} onChange={e => setSortBy(e.target.value)} className="ml-auto px-2 py-1 border rounded-lg text-sm bg-white"><option value="name">Sort: name</option><option value="expiry">Sort: expiry</option><option value="amount">Sort: least left</option></select>
+                                    <button onClick={() => setShowExport(true)} className="bg-green-600 text-white px-3 py-1 rounded-lg text-sm hover:bg-green-700">Export Excel</button>
                                 </div>
-                                {filtered.length === 0 ? <div className="bg-white p-8 rounded-lg shadow text-center text-gray-500">No compounds found</div> : (
-                                    <div className="grid gap-4">
-                                        {filtered.map(c => {
-                                            const st = status(c);
-                                            const isExpired = st.t === 'expired';
-                                            const isEmpty = c.currentAmount === 0;
-                                            return (
-                                                <div key={c.id} className={`bg-white p-6 rounded-lg shadow ${isExpired ? 'border-2 border-red-500' : isEmpty ? 'border-2 border-gray-400' : ''}`}>
-                                                    <div className="flex justify-between mb-4">
-                                                        <div><h3 className="text-xl font-bold">{c.name}</h3><p className="text-sm text-gray-600">CAS: {c.casNumber}</p></div>
-                                                        <div className="flex items-center gap-2">
-                                                            <span className={`px-3 py-1 rounded-full text-sm ${st.t === 'expired' ? 'bg-red-100 text-red-800' : st.t === 'warning' ? 'bg-yellow-100 text-yellow-800' : st.t === 'low' ? 'bg-orange-100 text-orange-800' : 'bg-green-100 text-green-800'}`}>{st.m}</span>
-                                                            {isEmpty && <span className="px-3 py-1 rounded-full text-sm bg-gray-100 text-gray-800">EMPTY</span>}
-                                                            {isAdmin && <button onClick={() => setEditC(c)} className="bg-gray-600 text-white px-3 py-1 rounded text-sm hover:bg-gray-700">Edit</button>}
-                                                            {isAdmin && <button onClick={() => confirmDelete(c)} className="bg-red-600 text-white px-3 py-1 rounded text-sm hover:bg-red-700">Delete</button>}
-                                                        </div>
-                                                    </div>
-                                                    <div className="grid md:grid-cols-2 gap-4 mb-4 text-sm">
-                                                        <div><p><strong>Available:</strong> <span className="text-blue-600 font-bold">{c.currentAmount} {c.unit}</span> / {c.initialAmount} {c.unit}</p><p><strong>Location:</strong> {c.location}</p><p><strong>Purchased:</strong> {c.purchaseDate}</p><p><strong>Batch:</strong> {batchRef(c)}</p></div>
-                                                        <div><p><strong>Expires:</strong> {c.expiryDate}</p><p><strong>Cost:</strong> {c.cost.toLocaleString()} UZS</p><p><strong>Supplier:</strong> {c.supplier}</p></div>
-                                                    </div>
-                                                    {c.usageHistory && c.usageHistory.length > 0 && (
-                                                        <div className="mt-4 pt-4 border-t"><h4 className="font-medium mb-2">Recent Usage:</h4>
-                                                        {c.usageHistory.slice(-3).reverse().map((u, i) => <p key={i} className="text-sm text-gray-600">{u.date} - {u.user}: {u.purpose} (-{u.amount} {c.unit})</p>)}</div>
-                                                    )}
-                                                    {!isExpired && !isEmpty && canTeach && (
-                                                        <div className="flex gap-2 mt-4">
-                                                            <button onClick={() => { setSelected(c); setShowUsage(true); }} className="flex-1 bg-blue-600 text-white py-2 rounded hover:bg-blue-700">Record Usage</button>
-                                                            {isAdmin && <button onClick={() => handleEmptyBottle(c)} className="flex-1 bg-orange-600 text-white py-2 rounded hover:bg-orange-700">Empty Bottle</button>}
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            );
-                                        })}
+                                {stock.length === 0 ? <div className="bg-white p-8 rounded-xl shadow text-center text-gray-500">Nothing here{isAdmin ? ' — add stock with “➕ Add stock”, or import your old Excel there.' : '.'}</div> : (
+                                    <div className="bg-white rounded-xl shadow overflow-x-auto">
+                                        <table className="w-full text-sm">
+                                            <thead><tr className="text-left text-gray-500 border-b"><th className="p-3">Reagent</th><th className="p-3">Left</th><th className="p-3">Shelf</th><th className="p-3">Batch</th><th className="p-3">Expires</th><th className="p-3" /></tr></thead>
+                                            <tbody>
+                                                {stock.slice(0, 300).map(c => {
+                                                    const st = status(c); const pct = Math.max(0, Math.min(100, (c.currentAmount / c.initialAmount) * 100)); const open = expandedId === c.id;
+                                                    return (
+                                                        <React.Fragment key={c.id}>
+                                                            <tr className="border-b hover:bg-slate-50 cursor-pointer" onClick={() => setExpandedId(open ? null : c.id)}>
+                                                                <td className="p-3"><div className="font-medium">{c.name}</div><div className="text-xs text-gray-500">{c.casNumber}</div></td>
+                                                                <td className="p-3 whitespace-nowrap"><div className="font-medium">{fmt(c.currentAmount)} {c.unit}</div><div className="h-1.5 w-24 bg-gray-200 rounded mt-1"><div className={`h-1.5 rounded ${pct < 20 ? 'bg-orange-500' : 'bg-green-500'}`} style={{ width: pct + '%' }} /></div></td>
+                                                                <td className="p-3">{c.location}</td>
+                                                                <td className="p-3">{batchRef(c)}</td>
+                                                                <td className="p-3 whitespace-nowrap"><span className={`px-2 py-1 rounded-full text-xs ${st.t === 'expired' ? 'bg-red-100 text-red-800' : st.t === 'warning' ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-700'}`}>{c.expiryDate}</span></td>
+                                                                <td className="p-3 whitespace-nowrap text-right" onClick={e => e.stopPropagation()}>
+                                                                    {canTeach && c.currentAmount > 0 && st.t !== 'expired' && <button onClick={() => { setSelected(c); setShowUsage(true); }} className="px-2 py-1 bg-blue-600 text-white rounded text-xs mr-1">Use</button>}
+                                                                    {isAdmin && c.currentAmount > 0 && st.t !== 'expired' && <button onClick={() => handleEmptyBottle(c)} className="px-2 py-1 bg-orange-500 text-white rounded text-xs mr-1">Empty</button>}
+                                                                    {isAdmin && <button onClick={() => setEditC(c)} className="px-2 py-1 border rounded text-xs mr-1">Edit</button>}
+                                                                    {isAdmin && <button onClick={() => confirmDelete(c)} className="px-2 py-1 border border-red-300 text-red-700 rounded text-xs">Delete</button>}
+                                                                </td>
+                                                            </tr>
+                                                            {open && <tr className="bg-slate-50 border-b"><td colSpan="6" className="p-3 text-xs text-gray-600">
+                                                                <div>Supplier: {c.supplier || '—'} · Purchased {c.purchaseDate} · Initial {fmt(c.initialAmount)} {c.unit}</div>
+                                                                {(c.usageHistory || []).length === 0 ? <div className="mt-1">No usage yet.</div> : (c.usageHistory || []).slice(-5).reverse().map((u, i) => <div key={i} className="mt-1">{u.date} · {u.user}: {u.purpose} (−{fmt(u.amount)} {c.unit})</div>)}
+                                                            </td></tr>}
+                                                        </React.Fragment>
+                                                    );
+                                                })}
+                                            </tbody>
+                                        </table>
+                                        {stock.length > 300 && <p className="p-3 text-xs text-gray-500">Showing 300 of {stock.length}. Use search or filters.</p>}
                                     </div>
                                 )}
                             </div>
