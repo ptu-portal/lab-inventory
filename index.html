@@ -153,6 +153,18 @@
             });
             return out;
         };
+        // Rows from this app's own Excel export ("Registration Info" sheet) -> compound docs.
+        const parseInventorySheet = (aoa) => {
+            const h = aoa.findIndex(r => r && r[0] === 'Compound Name'); if (h < 0) return [];
+            const col = {}; aoa[h].forEach((x, i) => { col[x] = i; });
+            const num = v => parseFloat(String(v === undefined ? '' : v).replace(/[^0-9.\-]/g, '')) || 0;
+            const str = k => r => (r[col[k]] === undefined ? '' : String(r[col[k]]));
+            return aoa.slice(h + 1).filter(r => r && r[col['Compound Name']]).map(r => ({
+                name: str('Compound Name')(r).trim(), casNumber: str('CAS Number')(r), currentAmount: num(r[col['Current Amount']]), initialAmount: num(r[col['Initial Amount']]) || num(r[col['Current Amount']]),
+                unit: str('Unit')(r) || 'g', location: str('Location')(r), purchaseDate: str('Purchase Date')(r), expiryDate: str('Expiry Date')(r), cost: num(r[col['Cost (UZS)']]),
+                supplier: str('Supplier')(r), deliveryCompany: str('Delivery Company')(r), registeredBy: str('Registered By')(r), registrationDate: str('Registration Date')(r) || today(), batchNo: '', usageHistory: []
+            }));
+        };
         const EditCompoundModal = ({ c, onClose, toast }) => {
             const [f, setF] = useState({ name: c.name, casNumber: c.casNumber || '', batchNo: c.batchNo || '', currentAmount: String(c.currentAmount), initialAmount: String(c.initialAmount), unit: c.unit, location: c.location || '', purchaseDate: c.purchaseDate || '', expiryDate: c.expiryDate || '', cost: String(c.cost || 0), supplier: c.supplier || '', deliveryCompany: c.deliveryCompany || '' });
             const [err, setErr] = useState('');
@@ -960,6 +972,25 @@
                 }
             };
 
+            const importInventory = (e) => {
+                const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+                const r = new FileReader();
+                r.onload = async () => {
+                    try {
+                        const wb = XLSX.read(r.result, { type: 'array' });
+                        const rows = parseInventorySheet(XLSX.utils.sheet_to_json(wb.Sheets['Registration Info'], { header: 1, raw: false, defval: '' }));
+                        const have = new Set(compounds.map(c => [norm(c.name), c.casNumber, c.purchaseDate, c.expiryDate].join('|')));
+                        let n = 0;
+                        for (const c of rows) {
+                            if (have.has([norm(c.name), c.casNumber, c.purchaseDate, c.expiryDate].join('|'))) continue;
+                            await window.firestore.addDoc(window.firestore.collection(window.db, 'compounds'), c); n++;
+                        }
+                        showSuccessNotification(`${n} compound(s) imported, ${rows.length - n} duplicate(s) skipped.`);
+                    } catch (err) { alert('Import failed: ' + err.message); }
+                };
+                r.readAsArrayBuffer(file);
+            };
+
             const confirmDelete = (compound) => { setCompoundToDelete(compound); setShowDeleteConfirm(true); };
 
             const deleteCompound = async () => {
@@ -1165,7 +1196,8 @@
 
                         {tab === 'register' && (
                             <div className="bg-white p-6 rounded-lg shadow">
-                                <h2 className="text-2xl font-bold mb-6">Register New Compound</h2>
+                                <div className="flex justify-between items-center mb-6"><h2 className="text-2xl font-bold">Register New Compound</h2>
+                                    <label className="px-4 py-2 border rounded-lg cursor-pointer hover:bg-gray-50 text-sm" title="Import the Excel file exported by the old app (sheet: Registration Info)">Import inventory (.xlsx)<input type="file" accept=".xlsx,.xls" className="hidden" onChange={importInventory} /></label></div>
                                 <div className="grid md:grid-cols-2 gap-4">
                                     <div><label className="block text-sm font-medium mb-2">Compound Name *</label>
                                     <input type="text" value={reg.name} onChange={e => handleNameChange(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Type name..." />
